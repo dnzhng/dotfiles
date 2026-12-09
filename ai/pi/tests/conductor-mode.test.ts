@@ -18,7 +18,7 @@ mock.module("@earendil-works/pi-ai", () => ({
 interface FakeContext {
 	cwd: string;
 	hasUI: boolean;
-	mode: "tui";
+	mode: "tui" | "rpc" | "print" | "json";
 	scopedModels: { model: FakeModel }[];
 	modelRegistry: { getAvailable(): FakeModel[] };
 	sessionManager: { getSessionId(): string; getEntries(): FakeEntry[]; getBranch(): FakeEntry[]; getTree(): FakeTreeNode[]; getEntry?(id: string): FakeEntry | undefined };
@@ -180,7 +180,6 @@ async function setup(h = makeHarness()): Promise<Harness> {
 	const extension = (await import("../extensions/conductor-mode/index.ts")).default;
 	extension(h.pi as never);
 	await h.handlers.get("session_start")?.[0]?.({}, h.ctx);
-	await h.commands.get("conductor")?.(undefined, h.ctx);
 	return h;
 }
 
@@ -209,6 +208,43 @@ function nativeStatus(
 }
 
 describe("conductor-mode", () => {
+	test("defaults on in a fresh TUI session and persists the enabled marker", async () => {
+		const h = makeHarness();
+		const extension = (await import("../extensions/conductor-mode/index.ts")).default;
+		extension(h.pi as never);
+		await h.handlers.get("session_start")?.[0]?.({ reason: "startup" }, h.ctx);
+		expect(h.activeTools()).toContain("conductor_worker");
+		expect(h.entries.filter((entry) => entry.customType === "conductor-mode").at(-1)?.data).toMatchObject({ enabled: true });
+	});
+
+	test("preserves explicit off through reload and does not default on outside TUI", async () => {
+		const h = makeHarness();
+		const extension = (await import("../extensions/conductor-mode/index.ts")).default;
+		extension(h.pi as never);
+		await h.handlers.get("session_start")?.[0]?.({ reason: "startup" }, h.ctx);
+		await h.commands.get("conductor")?.(undefined, h.ctx);
+		expect(h.activeTools()).not.toContain("conductor_worker");
+		await h.handlers.get("session_start")?.[0]?.({ reason: "reload" }, h.ctx);
+		expect(h.activeTools()).not.toContain("conductor_worker");
+		const rpc = makeHarness();
+		rpc.ctx.mode = "rpc";
+		const rpcExtension = (await import("../extensions/conductor-mode/index.ts")).default;
+		rpcExtension(rpc.pi as never);
+		await rpc.handlers.get("session_start")?.[0]?.({ reason: "startup" }, rpc.ctx);
+		expect(rpc.activeTools()).not.toContain("conductor_worker");
+		expect(rpc.entries.filter((entry) => entry.customType === "conductor-mode")).toHaveLength(0);
+	});
+
+	test("does not default on when plan mode is active", async () => {
+		const h = makeHarness();
+		h.branch.push({ type: "custom", customType: "plan-mode", data: { enabled: true } });
+		const extension = (await import("../extensions/conductor-mode/index.ts")).default;
+		extension(h.pi as never);
+		await h.handlers.get("session_start")?.[0]?.({ reason: "startup" }, h.ctx);
+		expect(h.activeTools()).not.toContain("conductor_worker");
+		expect(h.entries.filter((entry) => entry.customType === "conductor-mode")).toHaveLength(0);
+	});
+
 	test("registers an inactive model-only wrapper, keeps normal tools active, and inherits worker policy", async () => {
 		const h = makeHarness();
 		const extension = (await import("../extensions/conductor-mode/index.ts")).default;
@@ -217,7 +253,6 @@ describe("conductor-mode", () => {
 		expect(registered.defaultActive).toBe(false);
 		expect(registered.exposure).toBe("model-only");
 		await h.handlers.get("session_start")?.[0]?.({}, h.ctx);
-		await h.commands.get("conductor")?.(undefined, h.ctx);
 		expect(h.activeTools()).toEqual([...baseTools, "conductor_worker"]);
 		expect(h.runtimeDefinition).toMatchObject({
 			inheritProjectContext: true,
@@ -269,7 +304,6 @@ describe("conductor-mode", () => {
 		const extension = (await import("../extensions/conductor-mode/index.ts")).default;
 		extension(h.pi as never);
 		await h.handlers.get("session_start")?.[0]?.({}, h.ctx);
-		await h.commands.get("conductor")?.(undefined, h.ctx);
 		expect(h.activeTools()).toContain("conductor_worker");
 		await h.commands.get("conductor")?.(undefined, h.ctx);
 		expect(h.activeTools()).not.toContain("conductor_worker");
@@ -334,6 +368,7 @@ describe("conductor-mode", () => {
 
 	test("removes a stale wrapper on inactive startup without changing other tools", async () => {
 		const h = makeHarness();
+		h.ctx.mode = "rpc";
 		h.setActiveTools([...baseTools, "conductor_worker"]);
 		const extension = (await import("../extensions/conductor-mode/index.ts")).default;
 		extension(h.pi as never);
@@ -343,6 +378,7 @@ describe("conductor-mode", () => {
 
 	test("does not append conductor entries in unused sessions", async () => {
 		const h = makeHarness();
+		h.ctx.mode = "rpc";
 		const extension = (await import("../extensions/conductor-mode/index.ts")).default;
 		extension(h.pi as never);
 		await h.handlers.get("session_start")?.[0]?.({}, h.ctx);
@@ -786,6 +822,7 @@ describe("conductor-mode", () => {
 		expect(h.entries.at(-1)?.data?.run).toBeUndefined();
 		expect(h.requests.some((item) => item.method === "spawn")).toBe(false);
 		h.setOwner("fork-session");
+		h.ctx.mode = "rpc";
 		await h.handlers.get("session_start")?.[0]?.({}, h.ctx);
 		expect(h.activeTools()).toEqual(h.originalTools);
 		expect((await execute(h, { action: "status" })).content[0]?.text).toContain("No active or retained worker");

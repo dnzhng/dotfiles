@@ -482,7 +482,7 @@ export default function conductor(pi: ExtensionAPI): void {
 	pi.on("context", async (event) => ({
 		messages: event.messages.filter((message) => state.enabled || (message as { customType?: string }).customType !== "conductor-context"),
 	}));
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		const sessionOwner = ctx.sessionManager.getSessionId();
 		owner = sessionOwner;
 		const entries = ctx.sessionManager.getEntries();
@@ -499,6 +499,9 @@ export default function conductor(pi: ExtensionAPI): void {
 			...(previous.run ? { run: { ...previous.run } } : {}),
 			...(previous.retained ? { retained: { ...previous.retained } } : {}),
 		} : { enabled: false };
+		const defaultOn = !previous && ctx.mode === "tui" && event.reason !== "reload" &&
+			pi.getFlag("plan") !== true && !planActive(ctx) && !hasUnfinishedDelegatedPlan(ctx);
+		if (defaultOn) state.enabled = true;
 
 		let repairedState = false;
 		if (oldRun?.status === "pending" && !oldRun.runId && !oldRun.asyncId) {
@@ -523,7 +526,7 @@ export default function conductor(pi: ExtensionAPI): void {
 			void reconcile(run);
 		});
 		ctx.ui.setStatus("conductor", state.enabled ? ctx.ui.theme.fg("accent", "🎛 conductor") : undefined);
-		if (repairedState) persist();
+		if (repairedState || defaultOn) persist();
 	});
 	const unresolved = () => state.run !== undefined;
 	pi.on("session_before_switch", async (_event, ctx) => {

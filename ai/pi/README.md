@@ -168,9 +168,10 @@ tmux set -pu -t "$TMUX_PANE" pane-colours
 printf '\033]104\007\033]110\007\033]111\007\033]112\007'
 ```
 
-`extensions/conductor-mode/` — opt-in director mode (`/conductor`,
-`/conductor status`) that adds a single owned worker; the parent keeps its
-normal tools and delegates implementation by default through a Speed/Quality worker.
+`extensions/conductor-mode/` — director mode enabled by default in interactive
+TUI sessions (`/conductor` toggles it, `/conductor status` inspects the worker).
+It adds a single owned worker; the parent keeps its normal tools and delegates
+implementation by default through a Speed/Quality worker.
 `conductor_worker` actions include `models` (bounded, searchable available-model
 catalog), `start`, `status`, `steer`, `stop`, and `resume`. The parent keeps its
 model and thinking level. Cancel starts nothing. A worker that may have started

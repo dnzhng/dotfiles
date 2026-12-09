@@ -59,8 +59,7 @@ function textResult(text: string, details: Record<string, unknown> = {}): ToolRe
 	return { content: [{ type: "text", text }], details };
 }
 
-function planActive(ctx: ExtensionContext): boolean {
-	const entries = ctx.sessionManager.getEntries();
+function planActive(ctx: ExtensionContext, entries = ctx.sessionManager.getBranch()): boolean {
 	const planEntry = entries
 		.filter((entry) => entry.type === "custom" && entry.customType === "plan-mode")
 		.at(-1);
@@ -68,6 +67,25 @@ function planActive(ctx: ExtensionContext): boolean {
 		? planEntry.data as { enabled?: boolean; executing?: boolean } | undefined
 		: undefined;
 	return plan?.enabled === true || plan?.executing === true;
+}
+
+function hasUnfinishedDelegatedPlan(ctx: ExtensionContext): boolean {
+	type Node = ReturnType<ExtensionContext["sessionManager"]["getTree"]>[number];
+	const pending: { node: Node; plan?: { executing?: boolean; executionRoute?: string } }[] =
+		ctx.sessionManager.getTree().map((node) => ({ node }));
+	while (pending.length) {
+		const { node, plan: inherited } = pending.pop()!;
+		let plan = inherited;
+		if (node.entry.type === "custom" && node.entry.customType === "plan-mode") {
+			plan = node.entry.data as { executing?: boolean; executionRoute?: string } | undefined;
+		}
+		if (node.children.length) {
+			for (const child of node.children) pending.push({ node: child, plan });
+		} else if (plan?.executing === true && plan.executionRoute !== "inline") {
+			return true;
+		}
+	}
+	return false;
 }
 
 function entryFor(state: NativeState, owner: string): NativeState & { owner: string } {
@@ -203,12 +221,18 @@ export default function conductor(pi: ExtensionAPI): void {
 		return error instanceof RpcError && RPC_ERROR_NO_ADMISSION.has(error.code ?? "");
 	}
 
-	async function dispatch(ctx: ExtensionContext, task: string, target: WorkerTarget): Promise<ToolResult> {
+	async function dispatch(ctx: ExtensionContext, task: string, target: WorkerTarget, signal?: AbortSignal): Promise<ToolResult> {
+		if (signal?.aborted) return blocked("Worker start was cancelled; no worker was started.");
 		const run: RunRef = { operation: "spawn", requestId: crypto.randomUUID(), target, status: "pending" };
 		state.run = run;
 		persist();
 		run.status = "unknown";
 		persist();
+		if (signal?.aborted) {
+			if (state.run === run) state.run = undefined;
+			persist();
+			return blocked("Worker start was cancelled; no worker was started.");
+		}
 		try {
 			const reply = await launch(pi, ctx, task, target, run);
 			const details = reply.data?.details;
@@ -234,7 +258,7 @@ export default function conductor(pi: ExtensionAPI): void {
 		}
 	}
 
-	async function startResume(ctx: ExtensionContext, message: string): Promise<ToolResult> {
+	async function startResume(ctx: ExtensionContext, message: string, signal?: AbortSignal): Promise<ToolResult> {
 		const previous = state.retained;
 		if (state.run) return blocked(`A worker is already unresolved. ${await reconcile(state.run)}`);
 		if (!previous || !eligibleForResume(previous)) {
@@ -248,10 +272,17 @@ export default function conductor(pi: ExtensionAPI): void {
 			target: previous.target,
 			status: "pending",
 		};
+		if (signal?.aborted) return blocked("Worker resume was cancelled; no worker was resumed.");
 		state.run = run;
 		persist();
 		run.status = "unknown";
 		persist();
+		if (signal?.aborted) {
+			if (state.run === run) state.run = undefined;
+			state.retained = previous;
+			persist();
+			return blocked("Worker resume was cancelled; no worker was resumed.");
+		}
 		try {
 			const reply = await control(pi, "resume", previous, message, run.requestId);
 			const details = reply.data?.details;
@@ -337,7 +368,10 @@ export default function conductor(pi: ExtensionAPI): void {
 				}
 				const targetError = targetAvailabilityReason(ctx, proposed);
 				if (targetError) return blocked(`The selected exact model is unavailable: ${targetError}; no worker was started.`);
-				if (params.priority === "Speed") return dispatch(ctx, params.task, proposed);
+				if (params.priority === "Speed") {
+					if (planActive(ctx) || hasUnfinishedDelegatedPlan(ctx)) return blocked("Conductor cannot start while plan mode is active or an unfinished delegated plan execution remains; return to and finish or close that plan first.");
+					return dispatch(ctx, params.task, proposed, _signal);
+				}
 				state.run = { operation: "spawn", requestId: crypto.randomUUID(), target: proposed, status: "pending" };
 				const offered = qualityOptions(ctx, proposed);
 				let choice: string | undefined;
@@ -363,13 +397,18 @@ export default function conductor(pi: ExtensionAPI): void {
 					state.run = undefined;
 					return blocked(`The approved target is unavailable: ${selectionError}; no worker was started.`);
 				}
+				if (planActive(ctx) || hasUnfinishedDelegatedPlan(ctx)) {
+					state.run = undefined;
+					return blocked("Conductor cannot start while plan mode is active or an unfinished delegated plan execution remains; return to and finish or close that plan first.");
+				}
 				state.run = undefined;
-				return dispatch(ctx, params.task, selected);
+				return dispatch(ctx, params.task, selected, _signal);
 			}
 			if (params.action === "resume") {
 				if (!state.enabled) return blocked("Conductor is inactive.");
 				if (!params.message?.trim()) return blocked("Resume requires a non-empty follow-up message.");
-				return startResume(ctx, params.message);
+				if (planActive(ctx) || hasUnfinishedDelegatedPlan(ctx)) return blocked("Conductor cannot resume while plan mode is active or an unfinished delegated plan execution remains; return to and finish or close that plan first.");
+				return startResume(ctx, params.message, _signal);
 			}
 			if (!state.enabled && !state.run) return blocked("Conductor is inactive.");
 			if (!state.run) return blocked("No active worker exists for this control action.");
@@ -409,10 +448,11 @@ export default function conductor(pi: ExtensionAPI): void {
 				ctx.ui.notify(`Conductor ${state.enabled ? "active" : "inactive"}; ${status}`);
 				return;
 			}
-			if (!state.enabled && planActive(ctx)) {
-				ctx.ui.notify("Conductor cannot start while plan mode or plan execution is active.", "warning");
+			if (!state.enabled && (planActive(ctx) || hasUnfinishedDelegatedPlan(ctx))) {
+				ctx.ui.notify("Conductor cannot start while plan mode is active or an unfinished delegated plan execution remains; return to and finish or close that plan first.", "warning");
 				return;
 			}
+
 			if (state.enabled && state.run) {
 				ctx.ui.notify(`Cannot exit while a worker is unresolved. ${await reconcile(state.run)}`, "warning");
 				return;
@@ -496,9 +536,19 @@ export default function conductor(pi: ExtensionAPI): void {
 		ctx.ui.notify("Cannot fork while Conductor owns an unresolved worker.", "warning");
 		return { cancel: true };
 	});
-	pi.on("session_before_tree", async (_event, ctx) => {
-		if (!unresolved()) return;
-		ctx.ui.notify("Cannot change the session tree while Conductor owns an unresolved worker.", "warning");
+	pi.on("session_before_tree", async (event, ctx) => {
+		if (unresolved()) {
+			ctx.ui.notify("Cannot change the session tree while Conductor owns an unresolved worker.", "warning");
+			return { cancel: true };
+		}
+		if (!state.enabled) return;
+		const target = ctx.sessionManager.getEntry(event.preparation.targetId);
+		if (!target) return;
+		const targetLeafId = target.type === "custom_message" || (target.type === "message" && target.message.role === "user")
+			? target.parentId
+			: target.id;
+		if (!targetLeafId || !planActive(ctx, ctx.sessionManager.getBranch(targetLeafId))) return;
+		ctx.ui.notify("Cannot enter a branch with an active plan while Conductor is enabled. Disable Conductor first.", "warning");
 		return { cancel: true };
 	});
 	pi.on("session_tree", async (_event, ctx) => {

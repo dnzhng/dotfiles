@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, mock, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getBus } from "../extensions/side-panel/bus.ts";
@@ -40,6 +41,7 @@ const PLAN_TEXT = [
 	"1. Do the first thing",
 	"2. Do the second thing",
 ].join("\n");
+const planBodyHash = (body: string) => createHash("sha256").update(body.trim()).digest("hex");
 
 const EXECUTE_ACTION = "Execute with subagents (track progress)";
 const EXECUTE_INLINE_ACTION = "Execute inline (track progress)";
@@ -68,7 +70,7 @@ interface Harness {
 	setPlanFlag: (enabled: boolean) => void;
 }
 
-async function loadExtension(): Promise<Harness> {
+async function loadExtension(labelSchema: boolean | null = true): Promise<Harness> {
 	const commands = new Map<string, (args: string | undefined, ctx: unknown) => Promise<void>>();
 	const handlers = new Map<string, ((event: unknown, ctx: unknown) => Promise<unknown>)[]>();
 	const entries: Harness["entries"] = [];
@@ -102,7 +104,10 @@ async function loadExtension(): Promise<Harness> {
 			return () => {};
 		},
 		getFlag: (name: string) => flags.has(name) ? planFlag : undefined,
-		getAllTools: () => ["subagent", "subagent_supervisor"].map((name) => ({ name })),
+		getAllTools: () => [
+			{ name: "subagent", parameters: labelSchema === null ? undefined : { properties: labelSchema ? { label: {} } : {} } },
+			{ name: "subagent_supervisor" },
+		],
 		getActiveTools: () => [...harness.activeTools],
 		setActiveTools: (names: string[]) => {
 			harness.activeTools = [...names];
@@ -137,6 +142,7 @@ interface CtxOptions {
 	availableModels?: FakeModel[];
 	currentModel?: FakeModel;
 	entries?: Harness["entries"];
+	branch?: Harness["entries"];
 	selects?: (string | undefined)[];
 	editor?: string | undefined;
 	scopedModels?: { model: FakeModel }[];
@@ -147,6 +153,7 @@ function makeCtx(options: CtxOptions = {}) {
 	const selects = [...(options.selects ?? [])];
 	const selectCalls: { title: string; options: string[] }[] = [];
 	const notifications: { message: string; type?: string }[] = [];
+	const defaultEntries = options.entries ?? [];
 
 	const ui = {
 		theme: {
@@ -173,7 +180,7 @@ function makeCtx(options: CtxOptions = {}) {
 		mode: "tui",
 		hasUI: true,
 		cwd: plansRoot,
-		sessionManager: { getEntries: () => options.entries ?? [], getSessionFile: () => "/tmp/session.jsonl", getSessionId: () => "test-session" },
+		sessionManager: { getEntries: () => defaultEntries, getBranch: () => options.branch ?? defaultEntries, getSessionFile: () => "/tmp/session.jsonl", getSessionId: () => "test-session" },
 		modelRegistry: {
 			find: (provider: string, id: string) => models.find((m) => m.provider === provider && m.id === id),
 			getAvailable: () => options.availableModels ?? models,
@@ -246,6 +253,123 @@ afterAll(() => {
 });
 
 describe("execution target persistence", () => {
+	test("restores divergent branch plans and markers across resume and A-B-empty-A navigation", async () => {
+		const planEntry = (enabled: boolean, todos: { step: number; text: string; completed: boolean }[]) =>
+			({ type: "custom", customType: "plan-mode", data: { enabled, executing: true, todos } }) as Harness["entries"][number];
+		const branchA: Harness["entries"] = [
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "[DONE:2]" }] } },
+			planEntry(false, [{ step: 1, text: "A one", completed: false }, { step: 2, text: "A two", completed: false }]),
+			{ type: "custom_message", customType: "plan-mode-execute", content: "execute" },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "[DONE:1]" }] } },
+		];
+		const branchB: Harness["entries"] = [
+			planEntry(false, [{ step: 3, text: "B three", completed: false }, { step: 4, text: "B four", completed: false }]),
+			{ type: "custom_message", customType: "plan-mode-execute", content: "execute" },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "[DONE:4]" }] } },
+		];
+		const abandoned: Harness["entries"] = [
+			planEntry(false, [{ step: 9, text: "Abandoned", completed: false }]),
+			{ type: "custom_message", customType: "plan-mode-execute", content: "execute" },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "[DONE:9]" }] } },
+		];
+		const noPlan: Harness["entries"] = [];
+		const h = await loadExtension();
+		const ctx = makeCtx({ entries: abandoned, branch: branchA });
+		let selected = branchA;
+		ctx.sessionManager.getBranch = () => selected;
+		await runSessionStart(h, ctx, "resume");
+		expect(getBus().todos?.items.map((todo) => todo.completed)).toEqual([true, false]);
+		expect(branchA[1]?.data?.todos).toEqual([{ step: 1, text: "A one", completed: false }, { step: 2, text: "A two", completed: false }]);
+		selected = branchB;
+		await h.handlers.get("session_tree")?.[0]?.({}, ctx);
+		expect(getBus().todos?.items.map((todo) => todo.completed)).toEqual([false, true]);
+		expect(branchB[0]?.data?.todos).toEqual([{ step: 3, text: "B three", completed: false }, { step: 4, text: "B four", completed: false }]);
+		selected = noPlan;
+		h.activeTools = ["read", "bash", "grep", "system-destination-tool"];
+		await h.handlers.get("session_tree")?.[0]?.({}, ctx);
+		expect(h.activeTools).toEqual(["read", "bash", "grep", "system-destination-tool"]);
+		expect(getBus().todos).toBeNull();
+		expect(await h.handlers.get("before_agent_start")?.[0]?.({ systemPromptOptions: { sections: {} } }, ctx)).toBeUndefined();
+		selected = branchA;
+		await h.handlers.get("session_tree")?.[0]?.({}, ctx);
+		expect(getBus().todos?.items.map((todo) => todo.completed)).toEqual([true, false]);
+	});
+
+	test("startup filters Pi-replayed tools while keeping the saved exit baseline", async () => {
+		const h = await loadExtension();
+		h.activeTools = ["read", "bash", "pi-added-tool"];
+		const ctx = makeCtx({ entries: [{ type: "custom", customType: "plan-mode", data: {
+			enabled: true,
+			toolsBeforePlanMode: ["read", "bash", "edit", "write"],
+		} }] });
+		const modelBefore = ctx.model;
+		await runSessionStart(h, ctx, "resume");
+		expect(h.activeTools).toContain("pi-added-tool");
+		expect(h.activeTools).toContain("read");
+		expect(h.activeTools).not.toContain("edit");
+		expect(h.activeTools).not.toContain("write");
+		expect(ctx.model).toBe(modelBefore);
+	});
+
+	test("preserves a replayed tool loadout declared after the plan transition", async () => {
+		const h = await loadExtension();
+		const ctx = makeCtx({ branch: [{ type: "custom", customType: "plan-mode", data: {
+			enabled: true,
+			toolsBeforePlanMode: ["read", "bash", "edit", "write"],
+		} }] });
+		await runSessionStart(h, ctx, "resume");
+		const destination: Harness["entries"] = [
+			{ type: "custom", customType: "plan-mode", data: { enabled: true, toolsBeforePlanMode: ["read", "bash", "edit", "write"] } },
+			{ type: "custom", customType: "plan-mode", data: { enabled: false, toolsBeforePlanMode: ["read", "bash", "edit", "write"] } },
+			{ type: "message", message: { role: "system", toolsAdded: [{ name: "read" }, { name: "bash" }, { name: "pi-replayed-tool" }] } },
+		];
+		h.activeTools = ["read", "bash", "pi-replayed-tool"];
+		ctx.sessionManager.getBranch = () => destination;
+		await h.handlers.get("session_tree")?.[0]?.({}, ctx);
+		expect(h.activeTools).toEqual(["read", "bash", "pi-replayed-tool"]);
+	});
+
+	test("restores the prior enabled snapshot baseline for a real inactive execution checkpoint", async () => {
+		const h = await loadExtension();
+		const entries: Harness["entries"] = [
+			{ type: "custom", customType: "plan-mode", data: { enabled: true, toolsBeforePlanMode: ["read", "bash", "edit", "write"] } },
+			{ type: "custom", customType: "plan-mode", data: { enabled: false, executing: true, executionRoute: "inline" } },
+		];
+		const ctx = makeCtx({ branch: entries });
+		h.activeTools = ["read", "bash"];
+		await runSessionStart(h, ctx, "resume");
+		expect(h.activeTools).toEqual(["read", "bash"]);
+		h.activeTools = ["read", "bash"];
+		await h.handlers.get("session_tree")?.[0]?.({}, ctx);
+		expect(h.activeTools).toEqual(["read", "bash", "edit", "write"]);
+	});
+
+	test("restores a delegated checkpoint baseline before enabling delegation tools", async () => {
+		const h = await loadExtension();
+		const destination: Harness["entries"] = [
+			{ type: "custom", customType: "plan-mode", data: { enabled: true, toolsBeforePlanMode: ["read", "bash", "edit", "write"] } },
+			{ type: "custom", customType: "plan-mode", data: { enabled: false, executing: true, executionRoute: "delegated" } },
+		];
+		const ctx = makeCtx({ branch: destination });
+		h.activeTools = ["read", "bash"];
+		await h.handlers.get("session_tree")?.[0]?.({}, ctx);
+		expect(h.activeTools).toContain("edit");
+		expect(h.activeTools).toContain("write");
+		expect(h.activeTools).toContain("subagent");
+		expect(h.activeTools).toContain("subagent_supervisor");
+	});
+
+	test("leaving plan for a branch with no plan or system entries restores the outgoing baseline", async () => {
+		const h = await loadExtension();
+		const outgoing: Harness["entries"] = [{ type: "custom", customType: "plan-mode", data: { enabled: true, toolsBeforePlanMode: ["read", "bash", "edit", "write"] } }];
+		const ctx = makeCtx({ branch: outgoing });
+		await runSessionStart(h, ctx, "resume");
+		h.activeTools = ["read", "bash"];
+		ctx.sessionManager.getBranch = (fromId?: string) => fromId === "outgoing" ? outgoing : [];
+		await h.handlers.get("session_tree")?.[0]?.({ oldLeafId: "outgoing" }, ctx);
+		expect(h.activeTools).toEqual(["read", "bash", "edit", "write"]);
+		expect(getBus().todos).toBeNull();
+	});
 	test("--plan startup persists initial state for same-session mode interlocks", async () => {
 		const h = await loadExtension();
 		h.setPlanFlag(true);
@@ -253,6 +377,20 @@ describe("execution target persistence", () => {
 		await runSessionStart(h, ctx, "new");
 		expect(lastEntry(h).enabled).toBe(true);
 		expect(h.activeTools).not.toContain("edit");
+	});
+
+	test("session-wide unresolved Conductor ownership blocks selected-branch plan restore and toggle", async () => {
+		const h = await loadExtension();
+		const ctx = makeCtx({
+			entries: [{ type: "custom", customType: "conductor-mode", data: { enabled: false, owner: "test-session", run: { status: "unknown" } } }],
+			branch: [{ type: "custom", customType: "plan-mode", data: { enabled: true } }],
+		});
+		await runSessionStart(h, ctx, "resume");
+		expect(lastEntry(h).enabled).toBe(false);
+		expect(h.activeTools).toEqual(["read", "bash", "edit", "write"]);
+		await enterPlanMode(h, ctx);
+		expect(lastEntry(h).enabled).toBe(false);
+		expect(ctx.notifications.some((notification) => notification.message.includes("Conductor owns"))).toBe(true);
 	});
 
 	test("Conductor startup wins over same-session --plan before model or tool changes", async () => {
@@ -311,6 +449,9 @@ describe("execution target persistence", () => {
 		expect(lastEntry(h).enabled).toBe(false);
 		expect(lastEntry(h).executing).toBe(true);
 		expect(lastEntry(h).executionConfig).toEqual({ provider: "p", id: "exec", thinkingLevel: "high" });
+		const inlineContext = await runBeforeAgentStart(h);
+		expect(inlineContext?.message?.content).toContain("Inline implementation:");
+		expect(inlineContext?.message?.content).not.toContain("purpose-first label");
 	});
 
 	test("delegation restores the parent model and thinking while routing the target to workers", async () => {
@@ -335,6 +476,8 @@ describe("execution target persistence", () => {
 		expect(h.sentMessages.at(-1)?.content).toContain("Do not apply this target to the parent session");
 		const runningContext = await runBeforeAgentStart(h);
 		expect(runningContext?.message?.content).toContain("native subagent tool");
+		expect(runningContext?.message?.content).toContain("short purpose-first label that includes the plan step number");
+		expect(runningContext?.message?.content).toContain("label each runs.all child the same way using its existing label property");
 		expect(runningContext?.message?.content).toContain('runs.all workflow with agent "plan-patch-worker", worktree: false');
 		expect(runningContext?.message?.content).toContain("git apply --check --recount");
 		expect(runningContext?.message?.content).toContain("Apply one patch at a time");
@@ -346,6 +489,17 @@ describe("execution target persistence", () => {
 		const resumedContext = await runBeforeAgentStart(resumed);
 		expect(resumedContext?.message?.content).toContain("Delegated implementation");
 		expect(resumedContext?.message?.content).toContain('model parameter to "p/exec:high"');
+	});
+
+	test.each([false, null])("omits label guidance for old or missing subagent schemas (%s)", async (schema) => {
+		const h = await loadExtension(schema);
+		const entries = executionEntries([{ step: 2, text: "Fix checkout", completed: false }]);
+		entries[0]!.data!.executionRoute = "delegated";
+		const ctx = makeCtx({ entries });
+		await runSessionStart(h, ctx, "resume");
+		const content = (await runBeforeAgentStart(h))?.message?.content ?? "";
+		expect(content).toContain("Delegated implementation:");
+		expect(content).not.toContain("purpose-first label");
 	});
 
 	test.each([true, false])("does not launch if the parent model cannot be restored (missing=%s)", async (missing) => {
@@ -648,6 +802,17 @@ describe("fresh-session execution", () => {
 		expect(ctx.notifications.some((notification) => notification.message.includes("Fresh plan execution is unavailable"))).toBe(true);
 	});
 	async function runFreshExecute(h: Harness, ctx: Ctx) {
+		const entry = ctx.sessionManager.getEntries().at(-1);
+		const planFile = entry?.type === "custom" ? (entry.data as { lastPlanFile?: string } | undefined)?.lastPlanFile : undefined;
+		if (typeof planFile === "string") writeFileSync(planFile, `---\ncreated: fixture\n---\n\n${PLAN_TEXT}\n`);
+		const branch = ctx.sessionManager.getBranch();
+		const snapshotIndex = branch.findLastIndex((item) => item.type === "custom" && item.customType === "plan-mode");
+		const planMessage = { type: "message", message: { role: "assistant", content: [{ type: "text", text: PLAN_TEXT }] } } as Harness["entries"][number];
+		if (snapshotIndex >= 0) branch.splice(snapshotIndex, 0, planMessage);
+		else {
+			branch.push(planMessage);
+			branch.push({ type: "custom", customType: "plan-mode", data: entry?.type === "custom" ? entry.data as Record<string, unknown> : {} });
+		}
 		const handler = h.commands.get("plan-exec-fresh");
 		if (!handler) throw new Error("/plan-exec-fresh command not registered");
 		await handler(undefined, ctx);
@@ -673,6 +838,139 @@ describe("fresh-session execution", () => {
 			},
 		});
 	}
+
+	test("keeps the session when a restored plan file has been deleted", async () => {
+		const h = await loadExtension();
+		const planFile = join(plansRoot, "deleted-plan.md");
+		const entries: Harness["entries"] = [{ type: "custom", customType: "plan-mode", data: {
+			enabled: true,
+			todos: [{ step: 1, text: "Do the first thing", completed: false }],
+			lastPlanFile: planFile,
+			lastPlanBodyHash: planBodyHash(PLAN_TEXT),
+		} }];
+		const ctx = makeCtx({ entries });
+		await runSessionStart(h, ctx, "resume");
+		const seeded: Harness["entries"] = [];
+		const kickoff: string[] = [];
+		const freshCtx = makeFreshCtx(ctx, seeded, kickoff);
+		await h.commands.get("plan-exec-fresh")?.(undefined, freshCtx);
+		expect(seeded).toEqual([]);
+		expect(kickoff).toEqual([]);
+		expect(ctx.notifications.some((notification) => notification.message.includes("no longer exists"))).toBe(true);
+	});
+
+	test("fails closed for legacy plan state without a body identity", async () => {
+		const h = await loadExtension();
+		const planFile = join(plansRoot, "legacy-plan.md");
+		writeFileSync(planFile, `---\ncreated: legacy\n---\n\n${PLAN_TEXT}\n`);
+		const ctx = makeCtx({ entries: [{ type: "custom", customType: "plan-mode", data: {
+			enabled: true,
+			todos: [{ step: 1, text: "Do the first thing", completed: false }],
+			lastPlanFile: planFile,
+		} }] });
+		await runSessionStart(h, ctx, "resume");
+		const seeded: Harness["entries"] = [];
+		const kickoff: string[] = [];
+		await h.commands.get("plan-exec-fresh")?.(undefined, makeFreshCtx(ctx, seeded, kickoff));
+		expect(seeded).toEqual([]);
+		expect(kickoff).toEqual([]);
+		expect(ctx.notifications.some((notification) => notification.message.includes("legacy plan state") && notification.message.includes("Regenerate the plan"))).toBe(true);
+	});
+
+	test("keeps the session when reading the saved plan fails", async () => {
+		const h = await loadExtension();
+		const ctx = makeCtx({ entries: [{ type: "custom", customType: "plan-mode", data: {
+			enabled: true,
+			todos: [{ step: 1, text: "Do the first thing", completed: false }],
+			lastPlanFile: plansRoot,
+			lastPlanBodyHash: planBodyHash(PLAN_TEXT),
+		} }] });
+		ctx.sessionManager.getBranch().push({ type: "message", message: { role: "assistant", content: [{ type: "text", text: PLAN_TEXT }] } });
+		await runSessionStart(h, ctx, "resume");
+		const seeded: Harness["entries"] = [];
+		const kickoff: string[] = [];
+		await h.commands.get("plan-exec-fresh")?.(undefined, makeFreshCtx(ctx, seeded, kickoff));
+		expect(seeded).toEqual([]);
+		expect(kickoff).toEqual([]);
+		expect(ctx.notifications.some((notification) => notification.message.includes("Could not read the saved plan"))).toBe(true);
+	});
+
+	test("rejects fresh execution when the saved plan body differs from its stored identity", async () => {
+		const h = await loadExtension();
+		const planFile = join(plansRoot, "changed-plan.md");
+		writeFileSync(planFile, `---\ncreated: changed\n---\n\n${PLAN_TEXT}\n`);
+		const latestPlan = "Title: Newer selected plan\n\n## Plan\n1. A different step";
+		const ctx = makeCtx({ entries: [{ type: "custom", customType: "plan-mode", data: {
+			enabled: true,
+			todos: [{ step: 1, text: "Do the first thing", completed: false }],
+			lastPlanFile: planFile,
+			lastPlanBodyHash: planBodyHash(latestPlan),
+		} }] });
+		ctx.sessionManager.getBranch().push(
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: PLAN_TEXT }] } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: latestPlan }] } },
+		);
+		await runSessionStart(h, ctx, "resume");
+		const seeded: Harness["entries"] = [];
+		const kickoff: string[] = [];
+		await h.commands.get("plan-exec-fresh")?.(undefined, makeFreshCtx(ctx, seeded, kickoff));
+		expect(seeded).toEqual([]);
+		expect(kickoff).toEqual([]);
+		expect(ctx.notifications.some((notification) => notification.message.includes("Regenerate the plan"))).toBe(true);
+	});
+
+	test("keeps plan A identity across a refinement message and acknowledgement before plan B snapshot", async () => {
+		const h = await loadExtension();
+		const planFile = join(plansRoot, "refined-plan.md");
+		const planB = "Title: Refined plan\n\n## Plan\n1. A distinct refined step";
+		writeFileSync(planFile, `---\ncreated: original\n---\n\n${PLAN_TEXT}\n`);
+		const branch: Harness["entries"] = [{
+			type: "custom", customType: "plan-mode", data: {
+				enabled: true,
+				todos: [{ step: 1, text: "Do the first thing", completed: false }],
+				lastPlanFile: planFile,
+				lastPlanBodyHash: planBodyHash(PLAN_TEXT),
+			},
+		}];
+		const ctx = makeCtx({ branch });
+		await runSessionStart(h, ctx, "resume");
+		branch.push({ type: "message", message: { role: "assistant", content: [{ type: "text", text: planB }] } });
+		await runAgentEnd(h, ctx, [{ type: "text", text: "Acknowledged." }]);
+		branch.push({ type: "custom", customType: "plan-mode", data: lastEntry(h) });
+		writeFileSync(planFile, `---\ncreated: refined\n---\n\n${planB}\n`);
+		const seeded: Harness["entries"] = [];
+		const kickoff: string[] = [];
+		await h.commands.get("plan-exec-fresh")?.(undefined, makeFreshCtx(ctx, seeded, kickoff));
+		expect(seeded).toEqual([]);
+		expect(kickoff).toEqual([]);
+		expect(ctx.notifications.some((notification) => notification.message.includes("Regenerate the plan"))).toBe(true);
+	});
+
+	test("accepts metadata-only changes to the saved historical plan", async () => {
+		const h = await loadExtension();
+		const ctx = makeCtx({ selects: [CONFIGURE_ACTION, "p/exec", "high", STAY_ACTION] });
+		await enterPlanMode(h, ctx);
+		await runAgentEnd(h, ctx);
+		const planFile = (lastEntry(h).lastPlanFile as string);
+		writeFileSync(planFile, `---\ncreated: metadata-only\ncwd: another-directory\n---\n\n${PLAN_TEXT}\n`);
+		const branch = ctx.sessionManager.getBranch();
+		branch.push({ type: "message", message: { role: "assistant", content: [{ type: "text", text: PLAN_TEXT }] } });
+		branch.push({ type: "custom", customType: "plan-mode", data: lastEntry(h) });
+		const seeded: Harness["entries"] = [];
+		const kickoff: string[] = [];
+		await h.commands.get("plan-exec-fresh")?.(undefined, makeFreshCtx(ctx, seeded, kickoff));
+		expect(kickoff).toHaveLength(1);
+		expect(seeded).toHaveLength(1);
+	});
+
+	test("does not reapply --plan on reload when the selected branch has no plan state", async () => {
+		const h = await loadExtension();
+		h.setPlanFlag(true);
+		const ctx = makeCtx({ branch: [] });
+		await runSessionStart(h, ctx, "reload");
+		expect(h.entries).toHaveLength(0);
+		expect(h.activeTools).toContain("edit");
+	});
 
 	test("seeds the target and applies it in the replacement session", async () => {
 		const h = await loadExtension();
@@ -708,6 +1006,7 @@ describe("fresh-session execution", () => {
 					todos: [{ step: 1, text: "Do the first thing", completed: false }],
 					executing: false,
 					lastPlanFile: join(plansRoot, "memory", "agent", ".plans", "plan.md"),
+					lastPlanBodyHash: planBodyHash(PLAN_TEXT),
 					executionConfig: { provider: "p", id: "exec", thinkingLevel: "high" },
 				},
 			},
@@ -735,6 +1034,7 @@ describe("fresh-session execution", () => {
 					todos: [{ step: 1, text: "Do the first thing", completed: false }],
 					executing: false,
 					lastPlanFile: join(plansRoot, "memory", "agent", ".plans", "plan.md"),
+					lastPlanBodyHash: planBodyHash(PLAN_TEXT),
 					executionConfig: { provider: "p", id: "deleted", thinkingLevel: "high" },
 				},
 			},
@@ -806,6 +1106,7 @@ describe("fresh-session execution", () => {
 					todos: [{ step: 1, text: "Do the first thing", completed: false }],
 					executing: false,
 					lastPlanFile: join(plansRoot, "memory", "agent", ".plans", "plan.md"),
+					lastPlanBodyHash: planBodyHash(PLAN_TEXT),
 					reviewConfig: { provider: "p", id: "deleted", thinkingLevel: "high" },
 				},
 			},
@@ -968,6 +1269,18 @@ describe("progress tracking", () => {
 		await runTurnEnd(h, ctx, [{ type: "text", text: "Verified the first step.\n[DONE:1] [DONE:2] PR A is force-pushed and GitHub reports it mergeable." }]);
 		expect(getBus().todos?.items.map((item) => item.completed)).toEqual([true, true]);
 		expect(lastEntry(h).todos).toEqual(getBus().todos?.items);
+	});
+
+	test("keeps an appended todo snapshot immutable within the same runtime", async () => {
+		const h = await loadExtension();
+		const entries = executionEntries([{ step: 1, text: "First step", completed: false }]);
+		const ctx = makeCtx({ entries });
+		await runSessionStart(h, ctx, "resume");
+		await runTurnEnd(h, ctx, [{ type: "text", text: "[DONE:1]" }]);
+		const appendedSnapshot = h.entries.at(-1)?.data?.todos as { completed: boolean }[];
+		expect(appendedSnapshot).not.toBe(entries[0]?.data?.todos);
+		expect((entries[0]?.data?.todos as { completed: boolean }[])[0]?.completed).toBe(false);
+		expect(appendedSnapshot[0]?.completed).toBe(true);
 	});
 
 	test("recognizes completion markers in thinking blocks", async () => {

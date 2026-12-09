@@ -26,8 +26,7 @@
  * path: renderLayoutFrame only calls getContentWidth + the child's render),
  * pinned to screen rows 0..viewportHeight-1 so the dock can never be covered.
  * With no bus content (side-panel absent, or nothing to show) output is
- * byte-identical to before. If you change MAX_WIDTH, also change it in
- * side-panel/index.ts — the panel width math keys off it.
+ * byte-identical to before.
  *
  * The patches go on PROTOTYPES, not instances: extensions only ever see pi's
  * renderer through a proxy (createInteractiveTuiReference) that forwards
@@ -49,22 +48,21 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ScrollView, TuiAltScreen, TuiMainScreen, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { getBus } from "./side-panel/bus.ts";
+import {
+	canShowSidePanel,
+	getBus,
+	MAX_TRANSCRIPT_WIDTH,
+	SIDE_PANEL_SPLICE_GAP,
+} from "./side-panel/bus.ts";
 
 // Column cap in terminal columns. Content is left-justified; the transcript
-// is padded out to full width on the right. On /reload the running session
-// picks up edits to this value (the patch record is updated in place).
-const MAX_WIDTH = 95;
+// is padded out to full width on the right.
+const MAX_WIDTH = MAX_TRANSCRIPT_WIDTH;
 
 const PATCHED = Symbol.for("pi.maxwidth.patched");
 const SCROLL_PATCHED = Symbol.for("pi.maxwidth.scrollview.patched");
 const ALT_COMPOSITE_PATCHED = Symbol.for("pi.maxwidth.altscreen.composite.patched");
 
-// Side-panel splice layout. The panel starts SPLICE_GAP columns after the cap;
-// the splice only runs when the margin is at least MIN_MARGIN columns (matches
-// side-panel/index.ts's capable threshold, ~122+ cols total).
-const SPLICE_GAP = 2;
-const MIN_MARGIN = 26;
 const LINE_RESET = "\x1b[0m";
 
 type RenderFn = (this: unknown, width: number) => string[];
@@ -131,10 +129,10 @@ export function patchMaxWidth(maxWidth: number = MAX_WIDTH): boolean {
 				// lines, and the dock lives after transcriptLines, so splicing stops
 				// there and can never cover the editor.
 				const panel = getBus().panel;
-				if (panel && width - state.maxWidth >= MIN_MARGIN + SPLICE_GAP) {
+				if (panel && canShowSidePanel(width, state.maxWidth)) {
 					const termRows = (this as { terminal?: { rows?: number } }).terminal?.rows ?? 0;
 					const start = Math.max(0, lines.length - termRows);
-					const col = state.maxWidth + SPLICE_GAP;
+					const col = state.maxWidth + SIDE_PANEL_SPLICE_GAP;
 					for (let i = 0; i < panel.lines.length; i++) {
 						const row = start + i;
 						if (row >= transcriptLines) break;
@@ -183,13 +181,13 @@ export function patchMaxWidth(maxWidth: number = MAX_WIDTH): boolean {
 				// a pi overlay (search bar, selector) wins over the panel where they
 				// overlap, never the other way around.
 				const panel = getBus().panel;
-				if (!panel || termWidth - state.maxWidth < MIN_MARGIN + SPLICE_GAP) {
+				if (!panel || !canShowSidePanel(termWidth, state.maxWidth)) {
 					return origComposite.call(this, lines, termWidth, termHeight);
 				}
 				const viewportHeight =
 					(this as { getPrimaryScrollView?: () => { viewportHeight?: number } | undefined }).getPrimaryScrollView?.()
 					?.viewportHeight ?? 0;
-				const col = state.maxWidth + SPLICE_GAP;
+				const col = state.maxWidth + SIDE_PANEL_SPLICE_GAP;
 				const spliced = [...lines];
 				for (let i = 0; i < Math.min(panel.lines.length, viewportHeight); i++) {
 					spliced[i] = splicePanelLine(spliced[i] ?? "", panel.lines[i]!, col, termWidth);

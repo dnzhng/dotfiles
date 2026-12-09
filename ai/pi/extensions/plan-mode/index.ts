@@ -57,6 +57,7 @@
  * changes, and a verify check per plan step.
  */
 
+import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -108,6 +109,7 @@ interface PlanModeState {
 	executing?: boolean;
 	toolsBeforePlanMode?: string[];
 	lastPlanFile?: string;
+	lastPlanBodyHash?: string;
 	modelBeforePlanMode?: { provider: string; id: string; thinkingLevel?: ModelThinkingLevel };
 	executionConfig?: ExecutionConfig;
 	executionRoute?: ExecutionRoute;
@@ -476,6 +478,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	let todoItems: TodoItem[] = [];
 	let toolsBeforePlanMode: string[] | undefined;
 	let lastPlanFile: string | undefined;
+	let lastPlanBodyHash: string | undefined;
 	let modelBeforePlanMode: { provider: string; id: string; thinkingLevel?: ModelThinkingLevel } | undefined;
 	let executionConfig: ExecutionConfig | undefined;
 	let executionRoute: ExecutionRoute | undefined;
@@ -565,10 +568,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	function persistState(): void {
 		pi.appendEntry("plan-mode", {
 			enabled: planModeEnabled,
-			todos: todoItems,
+			todos: todoItems.map((todo) => ({ ...todo })),
 			executing: executionMode,
 			toolsBeforePlanMode,
 			lastPlanFile,
+			lastPlanBodyHash,
 			modelBeforePlanMode,
 			executionConfig,
 			executionRoute,
@@ -716,12 +720,18 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 
 	function executionInstructions(route?: ExecutionRoute): string {
 		if (route === "delegated") {
+			const subagentTool = pi.getAllTools().find((tool) => tool.name === "subagent");
+			const supportsLabels = !!(subagentTool?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties?.label;
+			const labelInstruction = supportsLabels
+				? "For direct subagent launches, set a short purpose-first label that includes the plan step number (for example, ‘Step 2 · checkout fix’); label each runs.all child the same way using its existing label property."
+				: "";
 			const workerModel = executionConfig
 				? `Set each implementation subagent's model parameter to "${executionConfig.provider}/${executionConfig.id}:${executionConfig.thinkingLevel}". Do not apply this target to the parent session.`
 				: "Use implementation workers' configured defaults; do not change the parent session model.";
 			return `Delegated implementation: read the full plan before dispatch. Use the native subagent tool with async: true and agent "worker" for implementation. If needed, first activate it with subagents_enable. Use one in-place worker (worktree: false) for small or coupled work. For independent lanes with non-overlapping owned files and no unmet dependencies, use an async runs.all workflow with agent "plan-patch-worker", worktree: false, and a separate output artifact per lane. These workers have no checkout-writing tools and return unified diffs. Stop all writes to the shared checkout while workers prepare patches so they see a stable base. After this batch settles, inspect each patch for unexpected files or changes, ensure it ends in a newline, run git apply --check --recount, then apply it with git apply --recount. Apply one patch at a time and stop on any check failure. Workers that need to edit or run checks against actual edits must run serially in the shared checkout unless the user explicitly opts into isolated checkouts. For isolated writers, check clean-base eligibility and honor repo-specific setup such as Carrot graft. A plan's worktree suggestion alone is not opt-in.
 For each handoff pass the plan path or relevant plan text, step numbers, owned files, dependencies, verify check, and whether the worker may edit or must return a patch only.
 ${workerModel}
+${labelInstruction}
 Tell workers to send one-line updates at meaningful implementation and verification milestones, and immediately on blockers, through contact_supervisor({ reason: "progress_update", message: "..." }); use contact_supervisor({ reason: "need_decision", message: "..." }) for a blocking decision and wait. Keep the parent available for decisions and don't write concurrently in a worker's checkout. Yield for native completion; do not poll or wait with bg_wait. Before any dispatch, reconcile existing run IDs and handoffs for these steps. Never relaunch a step with a live run. On launch failure or unknown run state, stop and report what ran and what remains; don't silently retry, duplicate a writer, or switch to inline.
 After workers finish, inspect and integrate their changes, resolve conflicts, run the combined verify checks, and only then include [DONE:n] for each accepted step. A worker's completion alone is not acceptance. Then run the review/quality pass and comment-sweeper on the integrated changed-file list. Do not commit anything unless the user explicitly asks.`;
 		}
@@ -763,6 +773,7 @@ Do not commit anything unless the user explicitly asks.`;
 		executionMode = false;
 		todoItems = [];
 		lastPlanFile = undefined;
+		lastPlanBodyHash = undefined;
 		executionConfig = undefined;
 		executionRoute = undefined;
 		reviewConfig = undefined;
@@ -814,6 +825,26 @@ Do not commit anything unless the user explicitly asks.`;
 				ctx.ui.notify("Plan isn't saved to disk — fresh-session execution needs the plan file.", "warning");
 				return;
 			}
+			if (!existsSync(lastPlanFile)) {
+				ctx.ui.notify(`Plan file no longer exists: ${lastPlanFile}. The current session was kept.`, "warning");
+				return;
+			}
+			if (!lastPlanBodyHash) {
+				ctx.ui.notify("This plan has no saved body identity (legacy plan state). Regenerate the plan before fresh-session execution; the current session was kept.", "warning");
+				return;
+			}
+			let savedPlanBodyHash: string;
+			try {
+				const savedPlanBody = readFileSync(lastPlanFile, "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "").trim();
+				savedPlanBodyHash = createHash("sha256").update(savedPlanBody).digest("hex");
+			} catch (error) {
+				ctx.ui.notify(`Could not read the saved plan (${String(error)}). Regenerate the plan before fresh-session execution; the current session was kept.`, "warning");
+				return;
+			}
+			if (savedPlanBodyHash !== lastPlanBodyHash) {
+				ctx.ui.notify("The saved plan body no longer matches the current plan. Regenerate the plan before fresh-session execution; the current session was kept.", "warning");
+				return;
+			}
 			// Validate before replacing the session: the fresh instance applies the target from
 			// the seeded entry, and an unusable target must not launch execution.
 			if (executionConfig && !resolveConfiguredModel(ctx, executionConfig, "Execution")) return;
@@ -844,6 +875,7 @@ Do not commit anything unless the user explicitly asks.`;
 						todos,
 						executing: true,
 						lastPlanFile: planFile,
+						lastPlanBodyHash,
 						executionConfig: config,
 						executionRoute: "inline",
 						reviewConfig: reviewConfigForSession,
@@ -985,6 +1017,7 @@ ${executionInstructions(executionRoute)}${reviewLine ? `\n${reviewLine}` : ""}${
 				todoItems = [];
 				if (lastPlanFile && (await promptForExecutedPlanFile(ctx, lastPlanFile))) {
 					lastPlanFile = undefined; // file deleted — don't persist a stale path
+					lastPlanBodyHash = undefined;
 				}
 				executionRoute = undefined;
 				updateStatus(ctx);
@@ -1002,6 +1035,7 @@ ${executionInstructions(executionRoute)}${reviewLine ? `\n${reviewLine}` : ""}${
 			const extracted = extractTodoItems(planText);
 			if (extracted.length > 0) {
 				todoItems = extracted;
+				lastPlanBodyHash = createHash("sha256").update(planText.trim()).digest("hex");
 				const lastUser = [...event.messages].reverse().find((m) => m.role === "user");
 				const userText = (lastUser && getUserText(lastUser)) || undefined;
 				// One file per plan-mode session: any revised plan (the Refine flow or free-form
@@ -1100,62 +1134,70 @@ ${executionInstructions(executionRoute)}${reviewLine ? `\n${reviewLine}` : ""}${
 		}
 	});
 
-	// Restore state on session start/resume
+	function transitionToolsBaseline(entries: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>): string[] | undefined {
+		const planIndexes = entries.flatMap((entry, index) => entry.type === "custom" && entry.customType === "plan-mode" ? [index] : []);
+		const latestIndex = planIndexes.at(-1);
+		const previousIndex = planIndexes.at(-2);
+		if (latestIndex === undefined || previousIndex === undefined) return undefined;
+		const latest = entries[latestIndex];
+		const previous = entries[previousIndex];
+		const latestState = latest?.type === "custom" ? latest.data as PlanModeState | undefined : undefined;
+		const previousState = previous?.type === "custom" ? previous.data as PlanModeState | undefined : undefined;
+		if (!latestState || latestState.enabled !== false || (latestState.executing !== true && latestState.executing !== false)) return undefined;
+		if (!previousState || previousState.enabled !== true) return undefined;
+		const lastToolDeclaration = entries.findLastIndex((entry) => entry.type === "message" && "message" in entry && entry.message.role === "system" && (entry.message.toolsAdded?.length || entry.message.toolsRemoved?.length));
+		if (latestIndex <= lastToolDeclaration || !previousState.toolsBeforePlanMode) return undefined;
+		return [...previousState.toolsBeforePlanMode];
+	}
+
+	function hasSystemEntry(entries: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>): boolean {
+		return entries.some((entry) => entry.type === "message" && "message" in entry && entry.message.role === "system");
+	}
+
+	function restoreBranchState(entries: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>): PlanModeState | undefined {
+		let planIndex = -1;
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry?.type === "custom" && entry.customType === "plan-mode") {
+				planIndex = i;
+				break;
+			}
+		}
+		const planEntry = entries[planIndex];
+		const state = planEntry?.type === "custom" ? planEntry.data as PlanModeState | undefined : undefined;
+		planModeEnabled = state?.enabled ?? false;
+		todoItems = state?.todos?.map((todo) => ({ ...todo })) ?? [];
+		executionMode = state?.executing ?? false;
+		toolsBeforePlanMode = state?.toolsBeforePlanMode ? [...state.toolsBeforePlanMode] : undefined;
+		lastPlanFile = state?.lastPlanFile;
+		lastPlanBodyHash = state?.lastPlanBodyHash;
+		modelBeforePlanMode = state?.modelBeforePlanMode ? { ...state.modelBeforePlanMode } : undefined;
+		executionConfig = state?.executionConfig ? { ...state.executionConfig } : undefined;
+		executionRoute = state?.executionRoute;
+		reviewConfig = state?.reviewConfig ? { ...state.reviewConfig } : undefined;
+
+		if (state && executionMode && todoItems.length > 0) {
+			const executeIndex = entries.findLastIndex((entry) =>
+				(entry.type === "custom_message" || entry.type === "custom") && entry.customType === "plan-mode-execute",
+			);
+			const completionText = entries.slice(Math.max(planIndex, executeIndex) + 1)
+				.flatMap((entry) => entry.type === "message" && isAssistantMessage(entry.message) ? [getCompletionText(entry.message)] : [])
+				.join("\n");
+			markCompletedSteps(completionText, todoItems);
+		}
+		return state;
+	}
+
 	pi.on("session_start", async (event, ctx) => {
-		if (pi.getFlag("plan") === true) {
-			planModeEnabled = true;
-		}
-
-		const entries = ctx.sessionManager.getEntries();
-
-		// Restore persisted state
-		const planModeEntry = entries
-			.filter((e: { type: string; customType?: string }) => e.type === "custom" && e.customType === "plan-mode")
-			.pop() as { data?: PlanModeState } | undefined;
-
-		if (planModeEntry?.data) {
-			planModeEnabled = planModeEntry.data.enabled ?? planModeEnabled;
-			todoItems = planModeEntry.data.todos ?? todoItems;
-			executionMode = planModeEntry.data.executing ?? executionMode;
-			toolsBeforePlanMode = planModeEntry.data.toolsBeforePlanMode ?? toolsBeforePlanMode;
-			lastPlanFile = planModeEntry.data.lastPlanFile ?? lastPlanFile;
-			modelBeforePlanMode = planModeEntry.data.modelBeforePlanMode ?? modelBeforePlanMode;
-			executionConfig = planModeEntry.data.executionConfig ?? executionConfig;
-			executionRoute = planModeEntry.data.executionRoute;
-			reviewConfig = planModeEntry.data.reviewConfig ?? reviewConfig;
-		}
+		const entries = ctx.sessionManager.getBranch();
+		const planState = restoreBranchState(entries);
+		if (event.reason !== "reload" && pi.getFlag("plan") === true && (!planState || planState.enabled === undefined)) planModeEnabled = true;
 
 		if (conductorBlocksPlan(ctx) && (planModeEnabled || executionMode)) {
 			planModeEnabled = false;
 			executionMode = false;
 			ctx.ui.notify("Plan mode and plan execution were not restored because Conductor owns this session or an unresolved worker.", "warning");
 			persistState();
-		}
-
-		// On resume: re-scan messages to rebuild completion state
-		// Only scan messages AFTER the last "plan-mode-execute" to avoid picking up [DONE:n] from previous plans
-		const isResume = planModeEntry !== undefined;
-		if (isResume && executionMode && todoItems.length > 0) {
-			// Find the index of the last plan-mode-execute entry (marks when current execution started)
-			let executeIndex = -1;
-			for (let i = entries.length - 1; i >= 0; i--) {
-				const entry = entries[i] as { type: string; customType?: string };
-				if (entry.customType === "plan-mode-execute") {
-					executeIndex = i;
-					break;
-				}
-			}
-
-			// Only scan messages after the execute marker
-			const messages: AssistantMessage[] = [];
-			for (let i = executeIndex + 1; i < entries.length; i++) {
-				const entry = entries[i];
-				if (entry.type === "message" && "message" in entry && isAssistantMessage(entry.message as AgentMessage)) {
-					messages.push(entry.message as AssistantMessage);
-				}
-			}
-			const allText = messages.map(getCompletionText).join("\n");
-			markCompletedSteps(allText, todoItems);
 		}
 
 		if (planModeEnabled) {
@@ -1171,17 +1213,48 @@ ${executionInstructions(executionRoute)}${reviewLine ? `\n${reviewLine}` : ""}${
 				};
 			}
 			await switchToPlanModel(ctx);
-			enablePlanModeTools();
-		} else if (executionMode && executionRoute === "delegated") {
-			enableDelegationTools();
-		} else if (event.reason === "new" && executionMode && executionConfig) {
+			if (toolsBeforePlanMode === undefined) toolsBeforePlanMode = pi.getActiveTools();
+			pi.setActiveTools(getPlanModeTools(pi.getActiveTools()));
+		} else {
+			// Pi's active list on startup includes explicit launch --tools modifiers; don't
+			// override it with an older historical baseline. Tree navigation repairs separately.
+			if (executionMode && executionRoute === "delegated") enableDelegationTools();
+			if (event.reason === "new" && executionMode && executionConfig) {
 			// Fresh-session execute: the replacement session starts on the default model, so
 			// apply the per-plan target here (before the kickoff message). Resumes and reloads
 			// skip this, so a manual model change mid-execution is respected.
-			await applyExecutionConfig(ctx);
+				await applyExecutionConfig(ctx);
+			}
 		}
 		updateStatus(ctx);
-		if (planModeEnabled && pi.getFlag("plan") === true && !planModeEntry?.data) persistState();
+		if (planModeEnabled && pi.getFlag("plan") === true && !planState) persistState();
 		await cleanupExpiredPlans(ctx);
+	});
+
+	pi.on("session_tree", async (event, ctx) => {
+		const entries = ctx.sessionManager.getBranch();
+		const wasPlanActive = planModeEnabled;
+		const outgoingBaseline = toolsBeforePlanMode ? [...toolsBeforePlanMode] : undefined;
+		const outgoingBranch = event.oldLeafId ? ctx.sessionManager.getBranch(event.oldLeafId) : [];
+		const emptyDestination = entries.length === 0 || !hasSystemEntry(entries);
+		const transitionBaseline = transitionToolsBaseline(entries);
+		const emptyBranchBaseline = emptyDestination
+			? transitionToolsBaseline(outgoingBranch) ?? (wasPlanActive ? outgoingBaseline : undefined)
+			: undefined;
+		restoreBranchState(entries);
+		if (conductorBlocksPlan(ctx) && (planModeEnabled || executionMode)) {
+			planModeEnabled = false;
+			executionMode = false;
+		}
+		if (planModeEnabled) {
+			if (toolsBeforePlanMode === undefined) toolsBeforePlanMode = pi.getActiveTools();
+			pi.setActiveTools(getPlanModeTools(pi.getActiveTools()));
+		} else {
+			if (!conductorBlocksPlan(ctx) && (transitionBaseline || emptyBranchBaseline)) {
+				pi.setActiveTools(transitionBaseline ?? emptyBranchBaseline!);
+			}
+			if (executionMode && executionRoute === "delegated") enableDelegationTools();
+		}
+		updateStatus(ctx);
 	});
 }

@@ -21,7 +21,7 @@ interface FakeContext {
 	mode: "tui";
 	scopedModels: { model: FakeModel }[];
 	modelRegistry: { getAvailable(): FakeModel[] };
-	sessionManager: { getSessionId(): string; getEntries(): FakeEntry[]; getBranch(): FakeEntry[] };
+	sessionManager: { getSessionId(): string; getEntries(): FakeEntry[]; getBranch(): FakeEntry[]; getTree(): FakeTreeNode[]; getEntry?(id: string): FakeEntry | undefined };
 	ui: {
 		select(title: string, options: string[]): Promise<string | undefined>;
 		notify(message: string, type?: string): void;
@@ -29,7 +29,8 @@ interface FakeContext {
 		theme: { fg(color: string, text: string): string };
 	};
 }
-interface FakeEntry { type: string; customType?: string; data?: Record<string, unknown>; message?: { role: string; sections?: Record<string, string | null>; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] } }
+interface FakeEntry { type: string; id?: string; parentId?: string; customType?: string; data?: Record<string, unknown>; message?: { role: string; sections?: Record<string, string | null>; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] } }
+interface FakeTreeNode { entry: FakeEntry; children: FakeTreeNode[] }
 interface FakeRequest { version: 1; requestId: string; method: string; params: Record<string, unknown> }
 interface RuntimeRegistration { version: 1; name: string; definition: Record<string, unknown>; result?: unknown }
 interface FakeTool { name: string; exposure?: string; defaultActive?: boolean; execute(...args: unknown[]): Promise<FakeToolResult> }
@@ -52,7 +53,7 @@ interface Harness {
 	setModels(models: FakeModel[]): void;
 	setScope(models: FakeModel[]): void;
 	setSelect(handler: FakeContext["ui"]["select"]): void;
-	setStatusReply(reply: RpcReply): void;
+	setStatusReply(reply: RpcReply | (() => Promise<RpcReply>)): void;
 	setControlReply(reply: RpcReply): void;
 	setSpawnReply(reply: RpcReply | "transport-error"): void;
 	setOwner(owner: string): void;
@@ -71,6 +72,7 @@ function makeHarness(): Harness {
 	const requests: FakeRequest[] = [];
 	const entries: FakeEntry[] = [];
 	const branch: FakeEntry[] = [];
+	const tree: FakeTreeNode[] = [];
 	const activeToolWrites: string[][] = [];
 	const dynamicTools = new Set<string>();
 	const handlers = new Map<string, ExtensionHandler[]>();
@@ -83,7 +85,7 @@ function makeHarness(): Harness {
 		success: true,
 		data: { text: "Spawn accepted", details: { runId: "run-1", asyncId: "run-1", toolCallId: "rpc-spawn-request" } },
 	};
-	let statusReply: RpcReply = { success: true, data: { text: "State: running", details: { runId: "run-1" } } };
+	let statusReply: RpcReply | (() => Promise<RpcReply>) = { success: true, data: { text: "State: running", details: { runId: "run-1" } } };
 	let controlReply: RpcReply = { success: true, data: { text: "Accepted", details: { runId: "run-1", asyncId: "run-1" } } };
 	let active = [...baseTools];
 	const originalTools = [...active];
@@ -109,7 +111,11 @@ function makeHarness(): Harness {
 			const replyChannel = `subagents:rpc:v1:reply:${request.requestId}`;
 			const reply = request.method === "spawn" ? spawnReply : request.method === "status" ? statusReply : controlReply;
 			if (reply === "transport-error") throw new Error("transport failure");
-			queueMicrotask(() => listeners.get(replyChannel)?.forEach((handler) => handler({ ...reply, version: 1, requestId: request.requestId })));
+			if (request.method === "status" && typeof reply === "function") {
+				void reply().then((resolved) => listeners.get(replyChannel)?.forEach((handler) => handler({ ...resolved, version: 1, requestId: request.requestId })));
+			} else {
+				queueMicrotask(() => listeners.get(replyChannel)?.forEach((handler) => handler({ ...(reply as RpcReply), version: 1, requestId: request.requestId })));
+			}
 		},
 	};
 	const ctx: FakeContext = {
@@ -118,7 +124,7 @@ function makeHarness(): Harness {
 		mode: "tui",
 		scopedModels: [],
 		modelRegistry: { getAvailable: () => models },
-		sessionManager: { getSessionId: () => owner, getEntries: () => entries, getBranch: () => branch },
+		sessionManager: { getSessionId: () => owner, getEntries: () => entries, getBranch: () => branch, getTree: () => tree, getEntry: (id) => branch.find((entry) => (entry as { id?: string }).id === id) },
 		ui: {
 			select: async (_title, options) => options.find((option) => option.startsWith("Quality —")),
 			notify: () => undefined,
@@ -184,8 +190,8 @@ function worker(h: Harness): FakeTool {
 	return tool;
 }
 
-async function execute(h: Harness, params: Record<string, unknown>): Promise<FakeToolResult> {
-	return worker(h).execute("tool-call", params, undefined, undefined, h.ctx);
+async function execute(h: Harness, params: Record<string, unknown>, signal?: AbortSignal): Promise<FakeToolResult> {
+	return worker(h).execute("tool-call", params, signal, undefined, h.ctx);
 }
 
 function nativeStatus(
@@ -240,10 +246,83 @@ describe("conductor-mode", () => {
 		expect(h.activeTools()).toEqual([...baseTools, "subagent_supervisor"]);
 	});
 
+	test("rejects entering an active plan before tree navigation while idle Conductor is enabled", async () => {
+		const h = await setup();
+		const activePlan: FakeEntry = { type: "custom", id: "plan-entry", customType: "plan-mode", data: { enabled: true } };
+		const selectedPrompt: FakeEntry = { type: "message", id: "prompt-entry", parentId: "plan-entry", message: { role: "user" } };
+		h.branch.push(activePlan, selectedPrompt);
+		const branchLookups: (string | undefined)[] = [];
+		h.ctx.sessionManager.getBranch = ((fromId?: string) => {
+			branchLookups.push(fromId);
+			return fromId === "plan-entry" ? [activePlan] : [];
+		}) as typeof h.ctx.sessionManager.getBranch;
+		expect(h.activeTools()).toContain("conductor_worker");
+		expect(h.ctx.sessionManager.getEntry?.("prompt-entry")?.parentId).toBe("plan-entry");
+		const result = await h.handlers.get("session_before_tree")?.[0]?.({ preparation: { targetId: "prompt-entry" } }, h.ctx);
+		expect(result).toEqual({ cancel: true });
+		expect(branchLookups).toContain("plan-entry");
+		expect(h.activeTools()).toContain("conductor_worker");
+	});
+
+	test("checks selected plan on reactivation after navigating away", async () => {
+		const h = makeHarness();
+		const extension = (await import("../extensions/conductor-mode/index.ts")).default;
+		extension(h.pi as never);
+		await h.handlers.get("session_start")?.[0]?.({}, h.ctx);
+		await h.commands.get("conductor")?.(undefined, h.ctx);
+		expect(h.activeTools()).toContain("conductor_worker");
+		await h.commands.get("conductor")?.(undefined, h.ctx);
+		expect(h.activeTools()).not.toContain("conductor_worker");
+		h.branch.push({ type: "custom", customType: "plan-mode", data: { enabled: true } });
+		await h.commands.get("conductor")?.(undefined, h.ctx);
+		expect(h.activeTools()).not.toContain("conductor_worker");
+	});
+
+	test("blocks Conductor for unfinished delegated plans on sibling leaves but ignores inline and planning-only branches", async () => {
+		const plan = (data: Record<string, unknown>): FakeTreeNode => ({ entry: { type: "custom", customType: "plan-mode", data }, children: [] });
+		const siblingTree = (state: Record<string, unknown>): FakeTreeNode[] => [
+			{ entry: { type: "message" }, children: [plan(state)] },
+			{ entry: { type: "message" }, children: [] },
+		];
+		for (const state of [{ executing: true, executionRoute: "delegated" }, { executing: true }]) {
+			const h = makeHarness();
+			h.ctx.sessionManager.getTree = () => siblingTree(state);
+			const extension = (await import("../extensions/conductor-mode/index.ts")).default;
+			extension(h.pi as never);
+			await h.handlers.get("session_start")?.[0]?.({}, h.ctx);
+			await h.commands.get("conductor")?.(undefined, h.ctx);
+			expect(h.activeTools()).not.toContain("conductor_worker");
+			const enabled = await setup();
+			enabled.ctx.sessionManager.getTree = () => siblingTree(state);
+			const result = await execute(enabled, { action: "start", task: "Blocked", priority: "Speed" });
+			expect(result.content[0]?.text).toContain("finish or close that plan");
+			expect(enabled.requests.some((request) => request.method === "spawn")).toBe(false);
+		}
+		const resume = await setup();
+		await execute(resume, { action: "start", task: "Create retained run", priority: "Speed" });
+		resume.setStatusReply(nativeStatus("completed", "run-1", { state: "observed", runId: "run-1", resumeDisposition: "resumable" }));
+		await execute(resume, { action: "status" });
+		resume.ctx.sessionManager.getTree = () => siblingTree({ executing: true, executionRoute: "delegated" });
+		const blockedResume = await execute(resume, { action: "resume", message: "Do not resume" });
+		expect(blockedResume.content[0]?.text).toContain("finish or close that plan");
+		expect(resume.requests.some((request) => request.method === "resume")).toBe(false);
+		for (const tree of [
+			[{ entry: { type: "custom", customType: "plan-mode", data: { executing: true, executionRoute: "inline" } }, children: [] }],
+			[{ entry: { type: "custom", customType: "plan-mode", data: { enabled: true } }, children: [] }],
+			[{ entry: { type: "custom", customType: "plan-mode", data: { executing: false, executionRoute: "delegated" } }, children: [] }],
+		]) {
+			const h = await setup();
+			h.ctx.sessionManager.getTree = () => tree;
+			const result = await execute(h, { action: "start", task: "Allowed", priority: "Speed" });
+			expect(result.content[0]?.text).not.toContain("finish or close that plan");
+			expect(h.requests.some((request) => request.method === "spawn")).toBe(true);
+		}
+	});
+
 	test("refuses Conductor activation while same-session plan mode or execution is persisted", async () => {
 		for (const planState of [{ enabled: true }, { executing: true }]) {
 			const h = makeHarness();
-			h.entries.push({ type: "custom", customType: "plan-mode", data: planState });
+			h.branch.push({ type: "custom", customType: "plan-mode", data: planState });
 			const extension = (await import("../extensions/conductor-mode/index.ts")).default;
 			extension(h.pi as never);
 			await h.handlers.get("session_start")?.[0]?.({}, h.ctx);
@@ -632,7 +711,7 @@ describe("conductor-mode", () => {
 		h.setActiveTools(["read", "grep", "find", "ls", "subagent_supervisor"]);
 		h.branch.push({ type: "custom", customType: "conductor-mode", data: { enabled: true, owner: "owner-1", original: [...baseTools, "subagent_supervisor"] } });
 		h.branch.push({ type: "message", message: { role: "system", sections: { "conductor-director": "All other tool calls are blocked, including indirect and nested calls." }, toolsRemoved: [{ name: "edit" }, { name: "write" }] } });
-		h.entries.push(
+		h.branch.push(
 			{ type: "custom", customType: "plan-mode", data: { enabled: true } },
 			{ type: "custom", customType: "conductor-mode", data: { enabled: false, owner: "owner-1" } },
 		);
@@ -642,7 +721,7 @@ describe("conductor-mode", () => {
 		await h.handlers.get("before_agent_start")?.[0]?.({ systemPromptOptions: { sections: {} } }, h.ctx);
 		expect(h.activeTools()).not.toContain("edit");
 		expect(h.activeTools()).not.toContain("write");
-		h.entries.push({ type: "custom", customType: "plan-mode", data: { enabled: false } });
+		h.branch.push({ type: "custom", customType: "plan-mode", data: { enabled: false } });
 		await h.handlers.get("before_agent_start")?.[0]?.({ systemPromptOptions: { sections: {} } }, h.ctx);
 		expect(h.activeTools()).toContain("edit");
 	});

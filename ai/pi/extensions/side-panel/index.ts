@@ -11,7 +11,7 @@
  *   lines into the margin at render time (regular mode: into the padded
  *   transcript lines; fullscreen: into the composited screen rows).
  * - `bus.capable` (this extension owns it) is true when the margin is at least
- *   MIN_MARGIN cols (terminal ≳ 122 wide). plan-mode keys its widget
+ *   required margin. plan-mode keys its widget
  *   suppression and menu routing off it, so narrow terminals get today's stock
  *   behavior. A resize below the threshold while a menu is pending auto-resolves
  *   "stay" so the menu can never be stuck invisible-but-capturing.
@@ -43,14 +43,18 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { getBus, onBusChange, publishBus } from "./bus.ts";
+import {
+	canShowSidePanel,
+	getBus,
+	MAX_TRANSCRIPT_WIDTH,
+	onBusChange,
+	publishBus,
+	SIDE_PANEL_SPLICE_GAP,
+} from "./bus.ts";
 
-// Layout constants. MAX_WIDTH must match max-width.ts's cap; the panel is
-// spliced at column MAX_WIDTH + SPLICE_GAP and leaves the terminal's last
+// Layout constants. The panel is
+// spliced after SIDE_PANEL_SPLICE_GAP columns and leaves the terminal's last
 // column alone (the fullscreen scrollbar lives there).
-const MAX_WIDTH = 95;
-const SPLICE_GAP = 2;
-const MIN_MARGIN = 26;
 const MAX_PANEL_WIDTH = 40;
 const TOP_PADDING = 1;
 // Blank columns between the separator and the content. The bottom edge is
@@ -62,8 +66,6 @@ const WIDGET_KEY = "side-panel-capture";
 // Separator: a dim │ in the panel's first column on every row — top padding
 // and the full-height fill included — so it reads as one continuous vertical
 // line spanning the window height: the boundary between transcript and panel.
-// It costs one column of content width; all other spacing (SPLICE_GAP,
-// LEFT_PAD, TOP_PADDING) is unchanged.
 const SEPARATOR = "│";
 
 // #1c222b — must match box-editor.ts's EDITOR_BG so the overlay matches the input panel.
@@ -494,8 +496,8 @@ export default function sidePanelExtension(pi: ExtensionAPI): void {
 	let lastCompactAgentLines = "";
 
 	function panelWidth(): number {
-		const margin = (process.stdout.columns || 0) - MAX_WIDTH;
-		return Math.max(1, Math.min(MAX_PANEL_WIDTH, margin - SPLICE_GAP - 1));
+		const margin = (process.stdout.columns || 0) - MAX_TRANSCRIPT_WIDTH;
+		return Math.max(1, Math.min(MAX_PANEL_WIDTH, margin - SIDE_PANEL_SPLICE_GAP - 1));
 	}
 
 	function measureCapable(): boolean {
@@ -504,7 +506,7 @@ export default function sidePanelExtension(pi: ExtensionAPI): void {
 		} catch {
 			return false;
 		}
-		return (process.stdout.columns || 0) - MAX_WIDTH >= MIN_MARGIN;
+		return canShowSidePanel(process.stdout.columns || 0, MAX_TRANSCRIPT_WIDTH);
 	}
 
 	/** Current session identity in both forms pi-subagents may record. */
@@ -799,6 +801,10 @@ export default function sidePanelExtension(pi: ExtensionAPI): void {
 		// Menu pending takes precedence. Only arrows/Enter/Esc are captured;
 		// letters pass through so editor typing keeps working while deciding.
 		if (bus.menu && bus.capable) {
+			if (!measureCapable()) {
+				refresh();
+				return;
+			}
 			if (matchesKey(data, "up")) {
 				menuIndex = Math.max(0, menuIndex - 1);
 				rebuildPanel();

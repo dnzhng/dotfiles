@@ -7,7 +7,9 @@ import { getBus, publishBus } from "../extensions/side-panel/bus.ts";
 function mockPiTui(): void {
 	mock.module("@earendil-works/pi-tui", () => ({
 		isKeyRelease: () => false,
-		Key: { enter: "enter", ctrlAlt: (key: string) => `ctrl-alt-${key}`, ctrlShift: (key: string) => `ctrl-shift-${key}` },
+		Key: { enter: "enter", up: "up", down: "down", escape: "escape", tab: "tab", right: "right", left: "left", ctrlAlt: (key: string) => `ctrl-alt-${key}`, ctrlShift: (key: string) => `ctrl-shift-${key}`, shift: (key: string) => `shift-${key}` },
+		Editor: class { setText() {} handleInput() {} render(width: number) { return ["x".repeat(width)]; } },
+		Text: class {},
 		matchesKey: (input: string, key: string) => input === key,
 		truncateToWidth: (text: string, width: number) => text.slice(0, width),
 		visibleWidth: (text: string) => text.length,
@@ -153,6 +155,32 @@ describe("side panel", () => {
 			extension(pi as never);
 			await handlers.get("session_start")?.({}, ctx);
 
+			for (const width of [120, 121, 122]) {
+				setTerminalSize(width);
+				runningTimers[0]?.();
+				expect(getBus().capable).toBe(false);
+				expect(press?.("enter")).toBeUndefined();
+			}
+
+			let resolvedChoice: string | undefined;
+			setTerminalSize(123);
+			publishBus({ menu: { title: "Choose route", options: ["Execute inline"], resolve: (choice) => { resolvedChoice = choice; } } });
+			runningTimers[0]?.();
+			expect(getBus().capable).toBe(true);
+			expect(getBus().panel?.lines.join("\n")).toContain("Execute inline");
+			expect(press?.("enter")?.consume).toBe(true);
+			expect(resolvedChoice).toBe("Execute inline");
+
+			publishBus({ menu: { title: "Choose route", options: ["Execute inline"], resolve: (choice) => { resolvedChoice = choice; } } });
+			setTerminalSize(123);
+			runningTimers[0]?.();
+			setTerminalSize(122);
+			expect(press?.("enter")).toBeUndefined();
+			expect(resolvedChoice).toBeUndefined();
+			expect(getBus().menu).toBeNull();
+
+			setTerminalSize(130);
+			runningTimers[0]?.();
 			const wideLines = getBus().panel?.lines.join("\n") ?? "";
 			expect(wideLines).toContain("Alpha");
 			expect(wideLines).toContain("routing setup");

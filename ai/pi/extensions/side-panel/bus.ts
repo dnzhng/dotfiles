@@ -9,7 +9,7 @@
  * surviving record across /reload cycles and across module instances.
  *
  * Contract:
- * - capable: set by side-panel (present AND terminal wide enough, margin >= 26).
+ * - capable: set by side-panel (present AND terminal wide enough).
  *   plan-mode keys its widget suppression and menu routing off this, so a narrow
  *   terminal falls back to today's stock behavior with no flash.
  * - todos: published by plan-mode on every updateStatus/persistState; null when
@@ -22,6 +22,14 @@
  * - dispose: side-panel's cleanup hook, invoked by its own session_start on
  *   /reload re-entry so only one input handler/timer is ever live.
  */
+
+export const MAX_TRANSCRIPT_WIDTH = 95;
+export const SIDE_PANEL_SPLICE_GAP = 2;
+export const MIN_PANEL_SPACE_AFTER_GAP = 26;
+
+export function canShowSidePanel(width: number, transcriptWidth = MAX_TRANSCRIPT_WIDTH): boolean {
+	return width - transcriptWidth >= SIDE_PANEL_SPLICE_GAP + MIN_PANEL_SPACE_AFTER_GAP;
+}
 
 export interface SidePanelTodoItem {
 	step: number;

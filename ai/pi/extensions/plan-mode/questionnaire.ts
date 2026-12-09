@@ -115,6 +115,7 @@ export function registerQuestionnaireTool(pi: ExtensionAPI): void {
 				let inputMode = false;
 				let inputQuestionId: string | null = null;
 				let cachedLines: string[] | undefined;
+				let cachedWidth: number | undefined;
 				const answers = new Map<string, Answer>();
 
 				// Editor for "Type something" option
@@ -133,6 +134,7 @@ export function registerQuestionnaireTool(pi: ExtensionAPI): void {
 				// Helpers
 				function refresh() {
 					cachedLines = undefined;
+					cachedWidth = undefined;
 					tui.requestRender();
 				}
 
@@ -265,7 +267,7 @@ export function registerQuestionnaireTool(pi: ExtensionAPI): void {
 				}
 
 				function render(width: number): string[] {
-					if (cachedLines) return cachedLines;
+					if (cachedLines && cachedWidth === width) return cachedLines;
 
 					const lines: string[] = [];
 					const renderWidth = Math.max(1, width);
@@ -382,6 +384,7 @@ export function registerQuestionnaireTool(pi: ExtensionAPI): void {
 					lines.push(theme.fg("accent", "─".repeat(renderWidth)));
 
 					cachedLines = lines;
+					cachedWidth = width;
 					return lines;
 				}
 
@@ -389,6 +392,7 @@ export function registerQuestionnaireTool(pi: ExtensionAPI): void {
 					render,
 					invalidate: () => {
 						cachedLines = undefined;
+						cachedWidth = undefined;
 					},
 					handleInput,
 				};

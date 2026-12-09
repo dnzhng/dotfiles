@@ -64,6 +64,8 @@ interface Harness {
 	sentMessages: { customType?: string; content?: string }[];
 	sentUserMessages: { content: unknown; options?: Record<string, unknown> }[];
 	events: string[];
+	emittedEvents: { channel: string; value: unknown }[];
+	onEvent: (channel: string, handler: (value: unknown) => void) => void;
 	activeTools: string[];
 	setModelResult: boolean;
 	thinkingLevel: string;
@@ -77,6 +79,8 @@ async function loadExtension(labelSchema: boolean | null = true): Promise<Harnes
 	const sentMessages: Harness["sentMessages"] = [];
 	const sentUserMessages: Harness["sentUserMessages"] = [];
 	const events: string[] = [];
+	const emittedEvents: { channel: string; value: unknown }[] = [];
+	const eventListeners = new Map<string, ((value: unknown) => void)[]>();
 	const flags = new Set<string>();
 	let planFlag = false;
 	const harness: Harness = {
@@ -86,6 +90,8 @@ async function loadExtension(labelSchema: boolean | null = true): Promise<Harnes
 		sentMessages,
 		sentUserMessages,
 		events,
+		emittedEvents,
+		onEvent: (channel, handler) => eventListeners.set(channel, [...(eventListeners.get(channel) ?? []), handler]),
 		activeTools: ["read", "bash", "edit", "write"],
 		setModelResult: true,
 		thinkingLevel: "medium",
@@ -93,6 +99,16 @@ async function loadExtension(labelSchema: boolean | null = true): Promise<Harnes
 	};
 
 	const pi = {
+		events: {
+			on: (channel: string, handler: (value: unknown) => void) => {
+				eventListeners.set(channel, [...(eventListeners.get(channel) ?? []), handler]);
+				return () => {};
+			},
+			emit: (channel: string, value: unknown) => {
+				emittedEvents.push({ channel, value });
+				eventListeners.get(channel)?.forEach((handler) => handler(value));
+			},
+		},
 		registerTool: () => {},
 		registerFlag: (name: string) => { flags.add(name); },
 		registerShortcut: () => {},
@@ -390,6 +406,7 @@ describe("execution target persistence", () => {
 		expect(h.activeTools).toEqual(["read", "bash", "edit", "write"]);
 		await enterPlanMode(h, ctx);
 		expect(lastEntry(h).enabled).toBe(false);
+		expect(h.emittedEvents).toEqual([{ channel: "plan-mode:enter-request", value: "test-session" }]);
 		expect(ctx.notifications.some((notification) => notification.message.includes("Conductor owns"))).toBe(true);
 	});
 
@@ -413,12 +430,24 @@ describe("execution target persistence", () => {
 		expect(ctx.notifications.some((notification) => notification.message.includes("Plan mode enabled"))).toBe(true);
 	});
 
-	test("refuses plan mode when the same session has active Conductor ownership", async () => {
+	test("requests an idle Conductor handoff and enters Plan after its marker is disabled", async () => {
+		const entry = { type: "custom", customType: "conductor-mode", data: { enabled: true, owner: "test-session" } };
+		const h = await loadExtension();
+		const ctx = makeCtx({ entries: [entry] });
+		h.onEvent("plan-mode:enter-request", (sessionId) => {
+			expect(sessionId).toBe("test-session");
+			entry.data.enabled = false;
+		});
+		await enterPlanMode(h, ctx);
+		expect(h.emittedEvents).toEqual([{ channel: "plan-mode:enter-request", value: "test-session" }]);
+		expect(h.activeTools).not.toContain("edit");
+	});
+
+	test("remains blocked when the Conductor handoff is unresolved or unavailable", async () => {
 		const h = await loadExtension();
 		const ctx = makeCtx({ entries: [{ type: "custom", customType: "conductor-mode", data: { enabled: true, owner: "test-session" } }] });
 		await enterPlanMode(h, ctx);
-		expect(h.events).toEqual([]);
-		expect(ctx.sessionManager.getEntries()).toHaveLength(1);
+		expect(h.emittedEvents).toEqual([{ channel: "plan-mode:enter-request", value: "test-session" }]);
 		expect(ctx.notifications.some((notification) => notification.message.includes("Conductor is active"))).toBe(true);
 	});
 

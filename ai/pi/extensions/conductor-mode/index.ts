@@ -103,6 +103,7 @@ export default function conductor(pi: ExtensionAPI): void {
 	let registration: (() => void) | undefined;
 	let nativeReady = false;
 	let terminalUnsubscribe: (() => void) | undefined;
+	let planHandoffUnsubscribe: (() => void) | undefined;
 	const persist = () => pi.appendEntry("conductor-mode", entryFor(state, owner));
 
 	function recoveryTools(ctx: ExtensionContext): string[] {
@@ -145,6 +146,13 @@ export default function conductor(pi: ExtensionAPI): void {
 		}
 		const registered = new Set(pi.getAllTools().map((tool) => tool.name));
 		return [...eligible].filter((name) => registered.has(name));
+	}
+
+	function setEnabled(enabled: boolean, ctx: ExtensionContext): void {
+		state.enabled = enabled;
+		setTools(state.enabled);
+		ctx.ui.setStatus("conductor", state.enabled ? ctx.ui.theme.fg("accent", "🎛 conductor") : undefined);
+		persist();
 	}
 
 	function setTools(enabled: boolean, migration: string[] = []): void {
@@ -457,10 +465,7 @@ export default function conductor(pi: ExtensionAPI): void {
 				ctx.ui.notify(`Cannot exit while a worker is unresolved. ${await reconcile(state.run)}`, "warning");
 				return;
 			}
-			state.enabled = !state.enabled;
-			setTools(state.enabled);
-			ctx.ui.setStatus("conductor", state.enabled ? ctx.ui.theme.fg("accent", "🎛 conductor") : undefined);
-			persist();
+			setEnabled(!state.enabled, ctx);
 		},
 	});
 
@@ -526,6 +531,11 @@ export default function conductor(pi: ExtensionAPI): void {
 			void reconcile(run);
 		});
 		ctx.ui.setStatus("conductor", state.enabled ? ctx.ui.theme.fg("accent", "🎛 conductor") : undefined);
+		planHandoffUnsubscribe?.();
+		planHandoffUnsubscribe = pi.events.on("plan-mode:enter-request", (requestedOwner) => {
+			if (requestedOwner !== owner || !state.enabled || state.run) return;
+			setEnabled(false, ctx);
+		});
 		if (repairedState || defaultOn) persist();
 	});
 	const unresolved = () => state.run !== undefined;
@@ -562,5 +572,7 @@ export default function conductor(pi: ExtensionAPI): void {
 		registration = undefined;
 		terminalUnsubscribe?.();
 		terminalUnsubscribe = undefined;
+		planHandoffUnsubscribe?.();
+		planHandoffUnsubscribe = undefined;
 	});
 }

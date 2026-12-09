@@ -60,6 +60,7 @@ interface Harness {
 	setActiveTools(names: string[]): void;
 	registerDynamicTool(name: string): void;
 	emitProcessTerminal(runId: string): void;
+	emitPlanHandoff(sessionId: string): void;
 }
 
 const speedModel: FakeModel = { provider: "instacart-openai", id: "gpt-6-luna", name: "GPT-6 Luna", levels: ["low"] };
@@ -173,6 +174,7 @@ function makeHarness(): Harness {
 		setActiveTools: (names) => { active = [...names]; },
 		registerDynamicTool: (name) => { dynamicTools.add(name); },
 		emitProcessTerminal: (runId) => listeners.get("subagent:process-terminal")?.forEach((handler) => handler({ runId })),
+		emitPlanHandoff: (sessionId) => listeners.get("plan-mode:enter-request")?.forEach((handler) => handler(sessionId)),
 	};
 }
 
@@ -262,6 +264,21 @@ describe("conductor-mode", () => {
 		});
 		expect(h.runtimeDefinition?.systemPrompt).toContain("Use the launch checkout by default unless the task brief specifies another checkout or worktree.");
 		expect(h.runtimeDefinition?.systemPrompt).toContain("Unless the task brief explicitly directs otherwise, do not commit, push, create or switch branches");
+	});
+
+	test("Plan handoff disables idle Conductor and persists the off marker", async () => {
+		const h = await setup();
+		h.emitPlanHandoff(h.ctx.sessionManager.getSessionId());
+		expect(h.activeTools()).not.toContain("conductor_worker");
+		expect(h.entries.filter((entry) => entry.customType === "conductor-mode").at(-1)?.data).toMatchObject({ enabled: false });
+	});
+
+	test("Plan handoff preserves Conductor when a worker is unresolved", async () => {
+		const h = await setup();
+		await execute(h, { action: "start", task: "test", priority: "Speed" });
+		h.emitPlanHandoff(h.ctx.sessionManager.getSessionId());
+		expect(h.activeTools()).toContain("conductor_worker");
+		expect(h.entries.filter((entry) => entry.customType === "conductor-mode").at(-1)?.data).toMatchObject({ enabled: true, run: { status: "unknown" } });
 	});
 
 	test("removes only the Conductor tool on exit", async () => {

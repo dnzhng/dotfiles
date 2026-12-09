@@ -766,8 +766,11 @@ Do not commit anything unless the user explicitly asks.`;
 
 	async function togglePlanMode(ctx: ExtensionContext): Promise<void> {
 		if (conductorBlocksPlan(ctx)) {
-			ctx.ui.notify("Plan mode cannot start or toggle while Conductor is active or owns an unresolved worker.", "warning");
-			return;
+			if (!planModeEnabled) pi.events.emit("plan-mode:enter-request", ctx.sessionManager.getSessionId());
+			if (conductorBlocksPlan(ctx)) {
+				ctx.ui.notify("Plan mode cannot start or toggle while Conductor is active or owns an unresolved worker.", "warning");
+				return;
+			}
 		}
 		planModeEnabled = !planModeEnabled;
 		executionMode = false;

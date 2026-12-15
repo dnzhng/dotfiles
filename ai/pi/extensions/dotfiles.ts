@@ -17,9 +17,9 @@
  */
 
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 /** Dotfiles repo root: $DOTFILES_DIR, else ~/Code/dotfiles or ~/dotfiles (first with a .git). */
@@ -32,16 +32,39 @@ export function dotfilesDir(): string | undefined {
 	return undefined;
 }
 
-function git(dir: string, args: string[]): string {
-	return execFileSync("git", ["-C", dir, ...args], { stdio: ["ignore", "pipe", "ignore"] })
+function git(dir: string, args: string[], env?: NodeJS.ProcessEnv): string {
+	return execFileSync("git", ["-C", dir, ...args], { stdio: ["ignore", "pipe", "ignore"], env })
 		.toString()
 		.trim();
 }
 
-/** dirty/ahead/behind for one repo; undefined if git errors (not a repo, etc). */
-function repoState(dir: string): { dirty: boolean; ahead: number; behind: number } | undefined {
+function repoStatus(dir: string, excludedFile?: string): string {
+	const args = ["status", "--porcelain"];
+	if (excludedFile) {
+		try {
+			if (!statSync(excludedFile).isFile()) return git(dir, args);
+			const path = realpathSync(excludedFile);
+			const owner = realpathSync(git(dirname(path), ["rev-parse", "--show-toplevel"]));
+			if (owner === realpathSync(dir)) {
+				const pathspec = relative(owner, path).split(sep).join("/");
+				return git(dir, [...args, "--", `:(top,literal,exclude)${pathspec}`], {
+					...process.env,
+					GIT_LITERAL_PATHSPECS: "0",
+					GIT_GLOB_PATHSPECS: "0",
+					GIT_NOGLOB_PATHSPECS: "0",
+					GIT_ICASE_PATHSPECS: "0",
+				});
+			}
+		} catch {
+			// An unusable exclusion should not hide other sync issues.
+		}
+	}
+	return git(dir, args);
+}
+
+function repoState(dir: string, excludedFile?: string): { dirty: boolean; ahead: number; behind: number } | undefined {
 	try {
-		const dirty = git(dir, ["status", "--porcelain"]) !== "";
+		const dirty = repoStatus(dir, excludedFile) !== "";
 		let ahead = 0;
 		let behind = 0;
 		try {
@@ -85,14 +108,14 @@ function driftedAgentsFiles(root: string): string[] {
 }
 
 /** One string per actionable issue ("dotfiles: uncommitted changes, 2 behind", ...). */
-function collectIssues(root: string): string[] {
+function collectIssues(root: string, excludedPlanFile?: string): string[] {
 	const issues: string[] = [];
 	for (const { dir, label } of [
 		{ dir: root, label: "dotfiles" },
 		{ dir: join(root, "private"), label: "dotfiles-private" },
 	]) {
 		if (!existsSync(join(dir, ".git"))) continue;
-		const state = repoState(dir);
+		const state = repoState(dir, excludedPlanFile);
 		if (!state) continue;
 		const bits: string[] = [];
 		if (state.dirty) bits.push("uncommitted changes");
@@ -135,7 +158,15 @@ export default function (pi: ExtensionAPI) {
 		if (!root) return;
 		const repos = [root, join(root, "private")].filter((d) => existsSync(join(d, ".git")));
 		await Promise.all(repos.map(fetchRepo));
-		const issues = collectIssues(root);
+		const planEntry = event.reason === "new"
+			? ctx.sessionManager.getBranch().findLast((entry) =>
+				entry.type === "custom" && entry.customType === "plan-mode")
+			: undefined;
+		const planState = planEntry?.type === "custom"
+			? planEntry.data as { executing?: boolean; lastPlanFile?: string } | undefined
+			: undefined;
+		const excludedPlanFile = planState?.executing === true ? planState.lastPlanFile : undefined;
+		const issues = collectIssues(root, excludedPlanFile);
 		if (issues.length === 0 || promptOpen) return;
 		ctx.ui.notify(`Dotfiles out of date: ${issues.join("; ")} — run dotfiles-sync or /sync`, "warning");
 		promptOpen = true;

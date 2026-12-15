@@ -31,6 +31,7 @@ config.window_background_opacity = 0.75
 
 -- Cursor: steady block, matching iTerm2 (blink off).
 config.default_cursor_style = 'SteadyBlock'
+config.skip_close_confirmation_for_processes_named = {}
 
 -- Colors — iTerm2's default palette on a black background (the single,
 -- non-appearance-aware color set it actually used). Bump `background` to

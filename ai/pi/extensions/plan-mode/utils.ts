@@ -138,8 +138,18 @@ export function isSafeCommand(command: string): boolean {
 		return "_".repeat(match.length);
 	});
 	if (hasMultilineQuote || hasComplexSubstitution || /(^|\s)#/.test(masked)) return false;
-	const segments = masked.split(/[;&|\n()`]+/);
-	return segments.length > 0 && segments.every(isSafeSegment);
+	const tmuxCapturePattern = /^[ \t]*tmux[ \t]+capture-pane(?:[ \t]+(?:-p|-t[ \t]+(?:%?\w+|[\w.-]+:\d+(?:\.\d+)?)|-pt[ \t]+(?:%?\w+|[\w.-]+:\d+(?:\.\d+)?)|-S[ \t]+(?:-\d+|-)(?=[ \t]|$)|-E[ \t]+-?\d+))*[ \t]*$/;
+	const segments = [...masked.matchAll(/[^;&|\n()`]+/g)];
+	return segments.length > 0 && segments.every((match) => {
+		const segment = match[0];
+		if (!/^\s*tmux\b/.test(segment)) return isSafeSegment(segment);
+		const index = match.index!;
+		const end = index + segment.length;
+		if (sanitized !== command || /[()]/.test(masked) || /`/.test(masked)) return false;
+		const original = command.slice(index, end);
+		if (/['"\\$`()]/.test(original) || !tmuxCapturePattern.test(original)) return false;
+		return /(?:^|[ \t])-p(?:t)?(?:[ \t]|$)/.test(original);
+	});
 }
 
 export interface TodoItem {

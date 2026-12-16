@@ -348,35 +348,46 @@ scoping only narrows the fast-pick subset. `settings.base.json` deliberately
 doesn't define it.
 
 The source of truth is `private/ai/shared/pi/models.json`
-(`{"enabledModels": ["provider/model:level", ...]}`), applied by
-`private/ai/shared/pi/apply-models.sh` (default: restore settings.json from it,
-`--save`: fold a scope change back into it). The `enabled-models` extension runs
-both: at session start it restores the overlay, and at shutdown it saves the
-session's scope change as a **delta** — only models added or removed — so
-entries this machine can't resolve (provider auth missing, VPN off) and
-per-model thinking levels survive, and a save made on this machine doesn't
-drop other machines' picks. Removals do propagate, so removing a model here
-removes it everywhere after `/sync`.
+(`{"enabledModels": ["provider/model:level", ...]}`). A default restore resolves
+its exact versioned anchors against the local `~/.pi/agent/models.json` catalog.
+`--resolve` accepts provider/ID strings from Pi's live registry on stdin and
+returns the resolved scope, exact startup anchor mappings, and any promoted
+default; `--save` uses those mappings for scope deltas, then materializes
+settings from the live registry. Startup/reload may send `{available, catalog}`
+for a read-only recovery preflight, then apply once after registry refresh using
+the original default snapshot.
+
+Anchors are floors: a selection advances only to a newer numeric version of the
+same provider, family, and variant (flash-priority stays distinct from regular
+GLM); older-only and unrecognized IDs stay exact. The private overlay is not
+rewritten by automatic upgrades. Removing a live selection removes only its
+exact mapped anchors; unseen anchors are preserved, while anchors converged on
+one live version are removed together. Partial restores adopt models available
+from the current scope or registry; all-unresolved scopes, failed adoptions,
+and explicit `pi --models` sessions are barred from saving.
+
+At startup or reload, a scoped ID missing from the local model catalog triggers
+one direct `update-pi-config` attempt per hour, tracked under the user's Pi
+cache. Pi's registry is refreshed and the scope is reapplied even if the update
+or refresh fails; unresolved models then remain anchored and are never saved
+away.
 
 Entries must be exact `provider/model[:level]` refs — no globs or fuzzy ids,
 which `apply-models.sh` rejects. pi itself also accepts those forms, but a
 removed glob can't be identified on another machine.
 
-The save source is the live session scope, never `settings.json`: Gohan's
-`pi-config` hook can rewrite `enabledModels` as "every shared model" when it
-runs, and an external write can't change a running session's scope, so its
-list isn't captured as your selection. Instead the extension rewrites the
-running scope in place, matching the overlay against the model catalogue,
-so the restore applies without a restart. Session-only `/scoped-models`
-toggles are saved too — every session end (quit, `/new`, `/resume`, `/fork`,
-`/reload`) makes them permanent. Picking a default model outside the scope
-adds it to the scope and therefore to the overlay.
+The extension saves deltas from the live session scope, not `settings.json`,
+which Gohan's `pi-config` hook may widen. It applies the resolved subset in
+place; `/scoped-models` changes persist across session ends without dropping
+other machines' unavailable anchors. A removal deletes only exact anchors
+mapped to the removed live ID; unseen anchors of the same family remain.
 
-A restart notice appears only when the swap can't happen: `pi --models` (the
-CLI scope wins), an overlay whose entries all fail to resolve here, or a pi
-build that hands extensions a copy of the scope instead of the live array. In
-those cases the session is barred from saving, so a pre-restore scope never
-overwrites the overlay.
+On a fresh implicit startup or new session, it switches only a promoted saved
+default. If Pi's old default disappeared, it switches only when the active model
+is the first pre-restore scoped model (or the registry's first model when the
+scope was empty). It leaves unrelated active models alone. Explicit `--model`,
+`--models`, reload, resume, fork, and sessions with message history do not
+switch the active model.
 
 pi's own `/scoped-models` persist writes bare `provider/model` ids without the
 thinking level; because saves are deltas, untouched entries keep their `:high`

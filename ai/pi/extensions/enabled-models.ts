@@ -2,11 +2,11 @@
  * Enabled Models — keep pi's scoped-model list (`enabledModels` in
  * ~/.pi/agent/settings.json) in sync with the private dotfiles overlay, so a
  * Gohan pi update can't widen it and edits follow you across machines. All
- * sync logic lives in private/ai/shared/pi/apply-models.sh.
+ * family resolution and persistence lives in apply-models.sh.
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ScopedModel } from "@earendil-works/pi-coding-agent";
 import { dotfilesDir } from "./dotfiles.ts";
@@ -14,6 +14,19 @@ import { dotfilesDir } from "./dotfiles.ts";
 const SCRIPT_REL = join("private", "ai", "shared", "pi", "apply-models.sh");
 const LEVEL_SUFFIX = /:(off|minimal|low|medium|high|xhigh|max)$/;
 const RESTART_NOTICE = "Scoped models restored from the dotfiles list — restart pi to apply";
+const UPDATE_TIMEOUT_MS = 8_000;
+
+interface ResolveResult {
+	enabledModels: string[];
+	sourceAnchors: Record<string, string[]>;
+	previousDefault: string | null;
+	upgradedDefault: string | null;
+}
+
+interface ResolvePreflight {
+	needsRefresh: true;
+	originalDefault: string | null;
+}
 
 function applyScript(): string | undefined {
 	const root = dotfilesDir();
@@ -44,23 +57,6 @@ function modelKey(refs: string[]): string {
 	return refs.map((ref) => ref.replace(LEVEL_SUFFIX, "").toLowerCase()).sort().join(",");
 }
 
-function overlayRefs(script: string): string[] {
-	try {
-		const overlay = JSON.parse(readFileSync(join(dirname(script), "models.json"), "utf8"));
-		return Array.isArray(overlay.enabledModels) ? overlay.enabledModels : [];
-	} catch {
-		return [];
-	}
-}
-
-/** True when the session runs models the overlay doesn't list — the signature
- * of a scope read before a restore (Gohan's widened list). Overlay entries
- * that don't resolve here (no provider auth, VPN off) are not staleness. */
-function runsOutsideOverlay(startRefs: string[], overlay: string[]): boolean {
-	const known = new Set(overlay.map((ref) => modelKey([ref])));
-	return startRefs.some((ref) => !known.has(modelKey([ref])));
-}
-
 function resolveScope(
 	refs: string[],
 	available: readonly ScopedModel["model"][],
@@ -84,28 +80,189 @@ function adoptScope(ctx: ExtensionContext, target: ScopedModel[]): boolean {
 	return modelKey(scopeRefs(ctx.scopedModels)) === modelKey(scopeRefs(target));
 }
 
+function parseResult(output: string): ResolveResult | undefined {
+	try {
+		const result = JSON.parse(output) as Partial<ResolveResult>;
+		if (!Array.isArray(result.enabledModels) || !result.enabledModels.every((ref) => typeof ref === "string")) return;
+		if (!result.sourceAnchors || typeof result.sourceAnchors !== "object" || Array.isArray(result.sourceAnchors)) return;
+		for (const [modelId, anchors] of Object.entries(result.sourceAnchors)) {
+			if (!modelId.includes("/") || !Array.isArray(anchors) || !anchors.every((anchor) => typeof anchor === "string")) return;
+		}
+		if (result.previousDefault !== null && typeof result.previousDefault !== "string") return;
+		if (result.upgradedDefault !== null && typeof result.upgradedDefault !== "string") return;
+		if ((result.previousDefault === null) !== (result.upgradedDefault === null)) return;
+		for (const ref of [result.previousDefault, result.upgradedDefault]) {
+			if (ref !== null && (!ref.includes("/") || ref.startsWith("/") || ref.endsWith("/"))) return;
+		}
+		if (result.previousDefault === result.upgradedDefault && result.previousDefault !== null) return;
+		return result as ResolveResult;
+	} catch {
+		return undefined;
+	}
+}
+
+function explicitModelSelection(): boolean {
+	return process.argv.some((arg) => arg === "--model" || arg === "-m" || arg.startsWith("--model="));
+}
+
+function explicitScopeSelection(): boolean {
+	return process.argv.some((arg) => arg === "--models" || arg.startsWith("--models="));
+}
+
+function explicitThinking(): boolean {
+	return process.argv.some((arg) => arg === "--thinking" || arg.startsWith("--thinking="));
+}
+
+function parsePreflight(output: string): ResolvePreflight | undefined {
+	try {
+		const result = JSON.parse(output) as Partial<ResolvePreflight>;
+		if (result.needsRefresh !== true) return;
+		if (result.originalDefault !== null && typeof result.originalDefault !== "string") return;
+		if (typeof result.originalDefault === "string" && (!result.originalDefault.includes("/") || result.originalDefault.startsWith("/") || result.originalDefault.endsWith("/"))) return;
+		return result as ResolvePreflight;
+	} catch {
+		return undefined;
+	}
+}
+
+function requestedThinking(): ScopedModel["thinkingLevel"] | undefined {
+	const argument = process.argv.findIndex((arg) => arg === "--thinking" || arg.startsWith("--thinking="));
+	if (argument < 0) return undefined;
+	const current = process.argv[argument]!;
+	const level = current === "--thinking" ? process.argv[argument + 1] : current.slice("--thinking=".length);
+	return ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level ?? "")
+		? level as ScopedModel["thinkingLevel"]
+		: undefined;
+}
+
+function matchesRef(model: ScopedModel["model"], ref: string): boolean {
+	const separator = ref.indexOf("/");
+	return separator > 0 && model.provider === ref.slice(0, separator) && model.id === ref.slice(separator + 1);
+}
+
+async function advanceActiveDefault(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	eventReason: string,
+	result: ResolveResult,
+	initialRegistry: readonly ScopedModel["model"][],
+	targetScope: readonly ScopedModel[],
+): Promise<void> {
+	if (!result.previousDefault || !result.upgradedDefault) return;
+	if (eventReason !== "startup" && eventReason !== "new") return;
+	if (ctx.sessionManager.getBranch().some((entry) => entry.type === "message")) return;
+	if (explicitModelSelection() || explicitScopeSelection()) return;
+
+	const defaultIsScoped = ctx.scopedModels.length > 0
+		? ctx.scopedModels.some(({ model }) => matchesRef(model, result.previousDefault!))
+		: initialRegistry.some((model) => matchesRef(model, result.previousDefault!));
+	const fallback = ctx.scopedModels[0]?.model ?? initialRegistry[0];
+	const activeIsDefault = ctx.model && matchesRef(ctx.model, result.previousDefault);
+	const activeIsFallback = !defaultIsScoped && ctx.model && fallback &&
+		ctx.model.provider === fallback.provider && ctx.model.id === fallback.id;
+	const target = targetScope.find((entry) => matchesRef(entry.model, result.upgradedDefault!));
+	if ((!activeIsDefault && !activeIsFallback) || (ctx.model && matchesRef(ctx.model, result.upgradedDefault))) return;
+	if (!target) return;
+
+	const thinking = requestedThinking() ?? (explicitThinking() ? (ctx.thinkingLevel ?? pi.getThinkingLevel()) : target.thinkingLevel);
+	let changed: boolean;
+	try {
+		changed = await pi.setModel(target.model);
+	} catch (error) {
+		ctx.ui.notify(`Scoped models: could not activate upgraded default ${result.upgradedDefault} — ${String(error)}`, "warning");
+		return;
+	}
+	if (!changed) {
+		ctx.ui.notify(`Scoped models: could not activate upgraded default ${result.upgradedDefault}`, "warning");
+		return;
+	}
+
+	if (thinking) pi.setThinkingLevel(thinking);
+}
+
 export default function (pi: ExtensionAPI) {
 	let startRefs: string[] = [];
+	let startSourceAnchors: Record<string, string[]> = {};
 	let stale = false;
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		startRefs = scopeRefs(ctx.scopedModels);
+		startSourceAnchors = {};
 		stale = false;
 		const script = applyScript();
 		if (!script) return;
-		const overlay = overlayRefs(script);
-		const { error } = run(script, []);
-		if (error) {
-			ctx.ui.notify(`Scoped models: apply-models.sh failed — ${error}`, "warning");
+
+		const initialRegistry = ctx.modelRegistry.getAvailable();
+		const initialAvailable = initialRegistry.map(({ provider, id }) => `${provider}/${id}`);
+		const recoveryCandidate = (event.reason === "startup" || event.reason === "reload") && !explicitScopeSelection();
+		const initialCatalog = recoveryCandidate
+			? ctx.modelRegistry.getAll().map(({ provider, id }) => `${provider}/${id}`)
+			: undefined;
+		const initialRequest = recoveryCandidate
+			? { available: initialAvailable, catalog: initialCatalog }
+			: initialAvailable;
+		const resolution = run(script, ["--resolve"], JSON.stringify(initialRequest));
+		if (resolution.error) {
 			stale = true;
+			ctx.ui.notify(`Scoped models: resolve failed — ${resolution.error}`, "warning");
 			return;
 		}
-		const target = resolveScope(overlay, ctx.modelRegistry.getAvailable(), ctx.scopedModels);
-		if (process.argv.includes("--models") || (overlay.length > 0 && target.length === 0)) {
-			stale = runsOutsideOverlay(startRefs, overlay);
-			if (stale) ctx.ui.notify(RESTART_NOTICE, "info");
+		let result = parseResult(resolution.out ?? "");
+		let registry = initialRegistry;
+		if (!result) {
+			const preflight = parsePreflight(resolution.out ?? "");
+			if (!preflight || !recoveryCandidate) {
+				stale = true;
+				ctx.ui.notify("Scoped models: resolver returned invalid output", "warning");
+				return;
+			}
+			try {
+				execFileSync("update-pi-config", [], { timeout: UPDATE_TIMEOUT_MS, stdio: "ignore" });
+			} catch {}
+			try {
+				await ctx.modelRegistry.refresh();
+			} catch {}
+			registry = ctx.modelRegistry.getAvailable();
+			const finalRequest = {
+				available: registry.map(({ provider, id }) => `${provider}/${id}`),
+				catalog: ctx.modelRegistry.getAll().map(({ provider, id }) => `${provider}/${id}`),
+				originalDefault: preflight.originalDefault,
+			};
+			const finalResolution = run(script, ["--resolve"], JSON.stringify(finalRequest));
+			result = finalResolution.out && !finalResolution.error ? parseResult(finalResolution.out) : undefined;
+			if (!result) {
+				registry = initialRegistry;
+				const fallbackRequest = {
+					available: initialAvailable,
+					catalog: initialCatalog,
+					originalDefault: preflight.originalDefault,
+				};
+				const fallback = run(script, ["--resolve"], JSON.stringify(fallbackRequest));
+				result = fallback.out && !fallback.error ? parseResult(fallback.out) : undefined;
+				if (!result) {
+					stale = true;
+					ctx.ui.notify("Scoped models: resolve failed after catalog refresh", "warning");
+					return;
+				}
+			}
+		}
+
+		startSourceAnchors = result.sourceAnchors;
+		const target = resolveScope(result.enabledModels, registry, ctx.scopedModels);
+		const unresolved = result.enabledModels.length > 0 && target.length === 0;
+		if (explicitScopeSelection()) {
+			stale = true;
+			if (modelKey(startRefs) !== modelKey(scopeRefs(target))) ctx.ui.notify(RESTART_NOTICE, "info");
 			return;
 		}
+		if (unresolved) {
+			stale = true;
+			ctx.ui.notify(RESTART_NOTICE, "info");
+			return;
+		}
+
+		const eventReason = event.reason;
+		await advanceActiveDefault(pi, ctx, eventReason, result, initialRegistry, target);
 		if (modelKey(startRefs) === modelKey(scopeRefs(target))) return;
 		if (!adoptScope(ctx, target)) {
 			stale = true;
@@ -122,7 +279,8 @@ export default function (pi: ExtensionAPI) {
 		if (!script) return;
 		const current = scopeRefs(ctx.scopedModels);
 		if (modelKey(current) === modelKey(startRefs)) return;
-		const { error } = run(script, ["--save"], JSON.stringify({ start: startRefs, current }));
+		const available = ctx.modelRegistry.getAvailable().map(({ provider, id }) => `${provider}/${id}`);
+		const { error } = run(script, ["--save"], JSON.stringify({ start: startRefs, current, available, sourceAnchors: startSourceAnchors }));
 		if (error) ctx.ui.notify(`Scoped models: could not save — ${error}`, "warning");
 	});
 }
